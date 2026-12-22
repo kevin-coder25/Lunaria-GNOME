@@ -1,0 +1,12 @@
+{
+  "uuid": "lunaria-dock-zoom@kevin.local",
+  "name": "Lunaria Dock Zoom",
+  "description": "Smooth macOS-style wave magnification and lift effect when hovering dock app icons.",
+  "shell-version": [
+    "51"
+  ],
+  "version": 1,
+  "session-modes": [
+    "user"
+  ]
+}

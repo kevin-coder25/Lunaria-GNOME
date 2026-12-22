@@ -1,0 +1,271 @@
+/*
+ * Lunaria-GNOME — Cosmic Aurora Glass (GTK3)
+ * Matches GTK4 windows with midnight indigo glass, #f0f4ff ink, and 18px radii.
+ */
+
+@define-color theme_fg_color #eef3ff;
+@define-color theme_bg_color #10142a;
+@define-color theme_base_color #141933;
+@define-color theme_selected_bg_color #7cc4ff;
+@define-color theme_selected_fg_color #061830;
+@define-color theme_unfocused_selected_bg_color rgba(124, 196, 255, 0.45);
+@define-color theme_unfocused_selected_fg_color #061830;
+
+/* 18px CSD Window Chrome */
+decoration {
+  border-radius: 18px 18px 18px 18px;
+  box-shadow:
+    0 18px 44px rgba(4, 6, 18, 0.62),
+    0 4px 14px rgba(84, 130, 255, 0.14),
+    0 0 0 1px rgba(132, 182, 255, 0.34);
+}
+
+decoration:backdrop {
+  box-shadow:
+    0 10px 26px rgba(4, 6, 18, 0.42),
+    0 0 0 1px rgba(132, 182, 255, 0.20);
+}
+
+.maximized decoration,
+.fullscreen decoration,
+.tiled decoration {
+  border-radius: 0;
+  box-shadow: none;
+}
+
+window.background.csd {
+  background-color: #10142a;
+  color: #eef3ff;
+  border-radius: 18px;
+}
+
+window.background.csd.maximized,
+window.background.csd.fullscreen,
+window.background.csd.tiled {
+  border-radius: 0;
+}
+
+/* Cosmic Glass Headerbars */
+headerbar,
+.titlebar {
+  background-color: rgba(20, 25, 54, 0.92);
+  background-image: linear-gradient(
+    to bottom,
+    rgba(32, 40, 82, 0.94),
+    rgba(18, 22, 48, 0.92)
+  );
+  color: #f0f4ff;
+  border-bottom: 1px solid rgba(132, 182, 255, 0.22);
+  box-shadow: inset 0 1px 0 rgba(162, 198, 255, 0.20);
+}
+
+.csd headerbar,
+.csd .titlebar {
+  border-top-left-radius: 18px;
+  border-top-right-radius: 18px;
+}
+
+.maximized headerbar,
+.fullscreen headerbar,
+.tiled headerbar,
+.maximized .titlebar,
+.fullscreen .titlebar,
+.tiled .titlebar {
+  border-top-left-radius: 0;
+  border-top-right-radius: 0;
+}
+
+headerbar:backdrop,
+.titlebar:backdrop {
+  background-color: #11152c;
+  background-image: none;
+  color: rgba(240, 244, 255, 0.62);
+}
+
+/* Capsule Headerbar & Circular Window Control Buttons */
+headerbar button {
+  border-radius: 999px;
+  color: #f0f4ff;
+}
+
+headerbar button:hover {
+  background-color: rgba(115, 138, 225, 0.24);
+  color: #ffffff;
+}
+
+headerbar button:checked,
+headerbar button:active {
+  background-color: rgba(92, 133, 255, 0.36);
+  color: #ffffff;
+}
+
+headerbar button.titlebutton {
+  min-width: 24px;
+  min-height: 24px;
+  padding: 0;
+  border-radius: 999px;
+  background-color: rgba(115, 138, 225, 0.18);
+  color: #dce5ff;
+  border: none;
+}
+
+headerbar button.titlebutton:hover {
+  background-color: rgba(115, 138, 225, 0.34);
+  color: #ffffff;
+}
+
+headerbar button.titlebutton.close:hover {
+  background-color: rgba(238, 86, 108, 0.28);
+  color: #ff8e9e;
+}
+
+/* Light Blue Text Selection Across All GTK3 Apps & Browsers */
+selection,
+selection:focus,
+textview.view text selection,
+textview text selection,
+textview text:selected,
+textview text:selected:focus,
+entry selection,
+entry:focus selection,
+label selection,
+label:selected,
+spinbutton selection,
+treeview.view:selected,
+treeview.view:selected:focus,
+treeview.view.cell:selected,
+treeview.view.cell:selected:focus,
+treeview.view treeview.view.cell:selected,
+treeview.view treeview.view.cell:selected:focus,
+.view:selected,
+.view:selected:focus {
+  background-color: #7cc4ff;
+  background-image: none;
+  color: #061830;
+}
+
+treeview.view.cell:selected label,
+treeview.view.cell:selected:focus label,
+treeview.view treeview.view.cell:selected label,
+treeview.view treeview.view.cell:selected:focus label {
+  color: #061830;
+}
+
+selection:backdrop,
+textview.view:backdrop text:backdrop selection:backdrop,
+textview text selection:backdrop,
+entry selection:backdrop,
+label selection:backdrop,
+spinbutton selection:backdrop,
+treeview.view.cell:selected:backdrop,
+treeview.view treeview.view.cell:selected:backdrop {
+  background-color: rgba(124, 196, 255, 0.45);
+  background-image: none;
+  color: #061830;
+}
+
+/* Sidebars, Popovers, Entries & Accents */
+.sidebar,
+placessidebar {
+  background-color: rgba(16, 20, 44, 0.92);
+  color: #dce5ff;
+}
+
+.sidebar row:selected,
+placessidebar row:selected {
+  background-image: linear-gradient(
+    to right,
+    rgba(108, 122, 255, 0.34),
+    rgba(76, 184, 255, 0.24)
+  );
+  color: #ffffff;
+}
+
+popover,
+popover.background {
+  border-radius: 18px;
+  background-color: rgba(18, 23, 50, 0.94);
+  border: 1px solid rgba(132, 182, 255, 0.34);
+  color: #f0f4ff;
+}
+
+entry {
+  border-radius: 10px;
+  background-color: rgba(10, 13, 30, 0.58);
+  border: 1px solid rgba(132, 182, 255, 0.24);
+  color: #eef3ff;
+}
+
+entry:focus {
+  border-color: #4ec5ff;
+  box-shadow: 0 0 0 2px rgba(78, 197, 255, 0.26);
+}
+
+button.suggested-action {
+  background-image: linear-gradient(to right, #6b7cff, #38b6ff);
+  color: #ffffff;
+  border-color: rgba(132, 182, 255, 0.42);
+}
+
+switch:checked {
+  background-color: #5c85ff;
+}
+
+/* Non-CSD Menubars & Toolbars (e.g. virt-manager / KVM-QEMU) */
+menubar,
+.menubar {
+  background-color: #121731;
+  color: #eef3ff;
+  border-bottom: 1px solid rgba(132, 182, 255, 0.16);
+}
+
+toolbar {
+  background-color: #141933;
+  background-image: none;
+  color: #f0f4ff;
+  border-bottom: 1px solid rgba(132, 182, 255, 0.20);
+  padding: 3px 6px;
+}
+
+toolbar button,
+toolbar toolbutton > button,
+toolbar menutoolbutton button {
+  border-radius: 8px;
+  color: #f0f4ff;
+  background-color: transparent;
+  background-image: none;
+  border: 1px solid transparent;
+  box-shadow: none;
+}
+
+toolbar button:hover,
+toolbar toolbutton > button:hover,
+toolbar menutoolbutton button:hover {
+  background-color: rgba(115, 138, 225, 0.24);
+  border-color: rgba(132, 182, 255, 0.26);
+  color: #ffffff;
+}
+
+toolbar button:checked,
+toolbar button:active,
+toolbar toolbutton > button:checked,
+toolbar toolbutton > button:active,
+toolbar menutoolbutton button:checked,
+toolbar menutoolbutton button:active {
+  background-color: rgba(92, 133, 255, 0.34);
+  border-color: rgba(132, 182, 255, 0.42);
+  color: #ffffff;
+}
+
+toolbar button:disabled,
+toolbar toolbutton > button:disabled,
+toolbar menutoolbutton button:disabled {
+  background-color: transparent;
+  border-color: transparent;
+}
+
+toolbar button:disabled image,
+toolbar toolbutton > button:disabled image,
+toolbar menutoolbutton button:disabled image {
+  opacity: 0.42;
+}

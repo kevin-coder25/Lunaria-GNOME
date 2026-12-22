@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=X-GNOME-Metatheme
+Name=Lunaria-GNOME
+Comment=Cosmic Aurora Glass GNOME Shell theme matching midnight indigo, violet, and cyan silk wallpaper
+Encoding=UTF-8
+
+[X-GNOME-Metatheme]
+Name=Lunaria-GNOME
+GtkTheme=Lunaria-GNOME
+MetacityTheme=Adwaita
+IconTheme=macOS-GoldenGate-dark
+CursorTheme=Adwaita
+ButtonLayout=close,minimize,maximize:

@@ -1,0 +1,12 @@
+{
+  "uuid": "lunaria-window-animations@kevin.local",
+  "name": "Lunaria Window Animations",
+  "description": "macOS-style Genie (Magic Lamp) minimize/unminimize and fluid maximize/unmaximize window animations for GNOME Shell 51.",
+  "shell-version": [
+    "51"
+  ],
+  "version": 1,
+  "session-modes": [
+    "user"
+  ]
+}

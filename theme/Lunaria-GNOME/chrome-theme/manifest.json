@@ -1,0 +1,26 @@
+{
+  "manifest_version": 3,
+  "version": "1.0",
+  "name": "Lunaria Cosmic Aurora",
+  "description": "Cosmic midnight indigo glass browser theme matching Lunaria-GNOME Files.",
+  "theme": {
+    "colors": {
+      "frame": [16, 20, 42],
+      "frame_inactive": [14, 17, 36],
+      "frame_incognito": [12, 14, 32],
+      "toolbar": [20, 25, 54],
+      "tab_text": [240, 244, 255],
+      "tab_background_text": [169, 183, 220],
+      "tab_background_text_inactive": [132, 148, 188],
+      "bookmark_text": [220, 229, 255],
+      "ntp_background": [16, 20, 42],
+      "ntp_text": [240, 244, 255],
+      "ntp_link": [126, 182, 255],
+      "omnibox_background": [10, 13, 30],
+      "omnibox_text": [238, 243, 255],
+      "button_background": [92, 133, 255],
+      "toolbar_button_icon": [220, 229, 255],
+      "toolbar_top_separator": [40, 56, 108]
+    }
+  }
+}

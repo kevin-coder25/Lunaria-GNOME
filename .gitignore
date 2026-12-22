@@ -1,0 +1,23 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Archives & backups
+*.tar.gz
+*.tar.xz
+*.zip
+backups/
+tmp/
+
+# Icon caches
+icon-theme.cache
+
+# OS / Editor files
+.DS_Store
+*~
+.vscode/
+.idea/
+
+# Personal GTK bookmarks
+gtk-config/gtk-3.0/bookmarks
