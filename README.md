@@ -13,7 +13,7 @@
 
 <br/>
 
-<img src="assets/screenshots/desktop-cosmic.jpg" alt="Lunaria-GNOME Cosmic Aurora Desktop" width="95%"/>
+<img src="assets/screenshots/desktop-widget-hero.jpg" alt="Lunaria-GNOME Cosmic Aurora Desktop with Google Calendar Widget" width="95%"/>
 
 </div>
 
@@ -37,12 +37,32 @@
 <table>
   <tr>
     <td align="center" width="50%">
-      <img src="assets/screenshots/desktop-cosmic.jpg" alt="Desktop and Quick Settings"/>
-      <br/><sub><b>Cosmic Glass Desktop & Quick Settings</b> — borderless transparent top bar & aurora control center</sub>
+      <img src="assets/screenshots/desktop-widget-hero.jpg" alt="Desktop with Google Calendar & Reminders Widget"/>
+      <br/><sub><b>Cosmic Desktop & Calendar Widget</b> — top-right Google Calendar & Reminders widget with macOS 27 icons</sub>
     </td>
     <td align="center" width="50%">
-      <img src="assets/screenshots/calendar-glass.jpg" alt="Glass Calendar & Notifications Popover"/>
-      <br/><sub><b>Translucent Calendar & Notifications</b> — frosted indigo glass popover over wallpaper</sub>
+      <img src="assets/screenshots/notifications-dark-glass.jpg" alt="Dark Glass Calendar, Media & Notifications Popover"/>
+      <br/><sub><b>Dark Glass Notifications & Media</b> — translucent notification center, media player, calendar & weather</sub>
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="50%">
+      <img src="assets/screenshots/quick-settings-dark-glass.jpg" alt="Dark Glass Quick Settings"/>
+      <br/><sub><b>Dark Glass Quick Settings</b> — midnight-indigo frosted control center over desktop widget</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="assets/screenshots/apps-menu-glass.jpg" alt="Translucent Apps Menu"/>
+      <br/><sub><b>Translucent Apps Menu</b> — cosmic glass application launcher with macOS 27 Golden Gate icons</sub>
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="50%">
+      <img src="assets/screenshots/desktop-cosmic.jpg" alt="Desktop and Light Quick Settings"/>
+      <br/><sub><b>Light Crystal Glass Quick Settings</b> — borderless transparent top bar & earlier light glass look</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="assets/screenshots/calendar-glass.jpg" alt="Light Glass Calendar & Notifications Popover"/>
+      <br/><sub><b>Light Glass Calendar Popover</b> — frosted translucent calendar & notifications over wallpaper</sub>
     </td>
   </tr>
   <tr>
