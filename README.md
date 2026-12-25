@@ -27,7 +27,7 @@
 | **Unified GTK3 & GTK4 Configs** | [`gtk-config/`](gtk-config/) | Consistent cosmic glass styling across libadwaita, raw GTK4, and non-CSD GTK3 apps (including dark-mode `menubar`/`toolbar` contrast for tools like `virt-manager`) |
 | **macOS Genie Window Animations** | [`extensions/lunaria-window-animations@kevin.local/`](extensions/lunaria-window-animations@kevin.local/) | Custom `Clutter.DeformEffect` Genie minimize/unminimize + `360ms` `EASE_OUT_EXPO` maximize/unmaximize, synced seamlessly with rounded window corner borders |
 | **macOS Wave Dock Zoom** | [`extensions/lunaria-dock-zoom@kevin.local/`](extensions/lunaria-dock-zoom@kevin.local/) | Smooth wave-style icon magnification on hover for Dash to Dock |
-| **Calendar & Reminders Widget** | [`extensions/lunaria-calendar-widget@kevin.local/`](extensions/lunaria-calendar-widget@kevin.local/) | Top-right Wayland desktop widget (`Meta.WindowType.DESKTOP`) powered by GTK4 + Evolution Data Server with live **Google Calendar** and two-way **Google Tasks** reminders |
+| **Calendar & Reminders Widget** | [`extensions/lunaria-calendar-widget@kevin.local/`](extensions/lunaria-calendar-widget@kevin.local/) | Top-right Wayland desktop widget (`Meta.WindowType.DESKTOP`) powered by GTK4 + Evolution Data Server with live **Google Calendar** and two-way **Google Tasks** reminders, plus a **Light / Dark / System** theme switch and real frosted-glass blur (GNOME 51 with GTK 4.24+; solid glass elsewhere) |
 | **macOS 27 Golden Gate Icons** | [`scripts/install-icons.sh`](scripts/install-icons.sh) | Automated installer for Standard, Light, and Dark variants with Fedora GNOME fallback (`Adwaita,hicolor,breeze`) and custom app symlinks |
 
 ---

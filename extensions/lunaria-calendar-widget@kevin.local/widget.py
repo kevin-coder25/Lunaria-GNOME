@@ -2,9 +2,11 @@
 """Lunaria Calendar & Reminders Desktop Widget (GTK4 + Evolution Data Server)."""
 
 import calendar
+import ctypes
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 import math
+from pathlib import Path
 import sys
 import threading
 import time
@@ -43,6 +45,9 @@ TILT_SPEED = 11.0
 AUTO_REFRESH_SECONDS = 300
 CLOCK_TICK_SECONDS = 60
 
+THEMES = ("light", "dark", "system")
+SETTINGS_FILE = Path(GLib.get_user_config_dir()) / "lunaria-calendar-widget" / "settings.ini"
+
 LUNARIA_CSS = """
 window.lunaria-desktop-widget,
 window.lunaria-desktop-widget.background,
@@ -57,19 +62,17 @@ window.lunaria-desktop-widget:backdrop {
 }
 
 /* ---- Depth 0: main glass plate ---- */
+/* The sheen is made of inset shadows because GTK draws a visible seam through
+   rounded gradients while they are tilted in 3D. */
 .lunaria-card {
   padding: 16px 16px 16px 20px;
   border-radius: 30px;
-  background-color: rgba(17, 21, 46, 0.74);
-  background-image: linear-gradient(
-    165deg,
-    rgba(74, 86, 158, 0.42),
-    rgba(24, 29, 66, 0.30) 42%,
-    rgba(10, 13, 32, 0.42)
-  );
+  background-color: rgba(17, 21, 46, 0.80);
   color: #eef3ff;
   border: 1px solid rgba(190, 214, 255, 0.24);
   box-shadow:
+    inset 30px 60px 90px -40px rgba(150, 168, 255, 0.22),
+    inset -20px -60px 90px -40px rgba(8, 11, 32, 0.30),
     inset 0 1px 0 rgba(255, 255, 255, 0.30),
     inset 0 -1px 0 rgba(120, 170, 255, 0.10),
     0 2px 5px rgba(3, 5, 16, 0.30),
@@ -81,13 +84,9 @@ window.lunaria-desktop-widget:backdrop {
   padding: 5px;
   border-radius: 999px;
   background-color: rgba(38, 46, 94, 0.90);
-  background-image: linear-gradient(
-    to bottom,
-    rgba(140, 160, 240, 0.34),
-    rgba(50, 60, 122, 0.18)
-  );
   border: 1px solid rgba(205, 224, 255, 0.32);
   box-shadow:
+    inset 0 14px 18px -8px rgba(196, 208, 255, 0.30),
     inset 0 1px 0 rgba(255, 255, 255, 0.38),
     0 2px 4px rgba(3, 5, 16, 0.34),
     0 8px 16px rgba(3, 5, 16, 0.42);
@@ -470,6 +469,273 @@ scrollbar slider {
   background-color: rgba(180, 204, 255, 0.34);
 }
 
+/* ---- Theme switch ---- */
+.theme-switch {
+  padding: 3px;
+  border-radius: 999px;
+  background-color: rgba(6, 9, 24, 0.46);
+  border: 1px solid rgba(190, 212, 255, 0.16);
+  box-shadow: inset 0 2px 5px rgba(2, 3, 12, 0.40);
+}
+
+.theme-btn {
+  min-height: 24px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background-color: transparent;
+  background-image: none;
+  color: rgba(214, 226, 255, 0.86);
+  font-size: 11px;
+  font-weight: 600;
+  border: 1px solid transparent;
+  box-shadow: none;
+}
+
+.theme-btn:hover {
+  background-color: rgba(178, 200, 255, 0.18);
+  color: #ffffff;
+}
+
+.theme-btn.active {
+  background-color: rgba(168, 190, 255, 0.30);
+  border-color: rgba(206, 224, 255, 0.34);
+  color: #ffffff;
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.28),
+    0 2px 5px rgba(3, 5, 16, 0.30);
+}
+
+/* ==== Light theme: same geometry and depth, daylight glass ==== */
+.light .lunaria-card {
+  background-color: rgba(238, 243, 255, 0.88);
+  color: #18204a;
+  border-color: rgba(255, 255, 255, 0.78);
+  box-shadow:
+    inset 30px 60px 90px -40px rgba(255, 255, 255, 0.60),
+    inset -20px -60px 90px -40px rgba(196, 210, 246, 0.34),
+    inset 0 1px 0 rgba(255, 255, 255, 0.95),
+    inset 0 -1px 0 rgba(96, 124, 190, 0.14),
+    0 2px 5px rgba(24, 34, 80, 0.16),
+    0 9px 20px rgba(24, 34, 80, 0.24);
+}
+
+.light .ornament {
+  background-color: rgba(247, 250, 255, 0.95);
+  border-color: rgba(255, 255, 255, 0.90);
+  box-shadow:
+    inset 0 -14px 18px -8px rgba(206, 219, 250, 0.55),
+    inset 0 1px 0 #ffffff,
+    0 2px 4px rgba(24, 34, 80, 0.18),
+    0 8px 16px rgba(24, 34, 80, 0.26);
+}
+
+.light .tab-btn {
+  color: #3c4776;
+}
+
+.light .tab-btn:hover {
+  color: #18204a;
+  background-color: rgba(70, 96, 190, 0.13);
+}
+
+.light .tab-btn.active,
+.light .add-btn,
+.light .day-btn.day-today {
+  background-image: linear-gradient(145deg, #5266ee, #1a78cc);
+  color: #ffffff;
+  border-color: rgba(255, 255, 255, 0.60);
+}
+
+.light .add-btn:hover {
+  background-image: linear-gradient(145deg, #4458e0, #146bba);
+}
+
+.light .day-btn.day-today.day-selected {
+  border-color: #18204a;
+}
+
+.light .tab-badge {
+  background-color: #18204a;
+  color: #ffffff;
+}
+
+.light .header-day,
+.light .header-date,
+.light .month-title-btn,
+.light .section-heading,
+.light .event-title,
+.light .reminder-title {
+  color: #18204a;
+}
+
+.light .header-subtitle,
+.light .weekday-label,
+.light .section-meta,
+.light .event-meta,
+.light .muted-note,
+.light .completed-toggle-btn {
+  color: #46517f;
+}
+
+.light .icon-btn,
+.light .nav-arrow-btn,
+.light .due-chip-btn {
+  background-color: rgba(255, 255, 255, 0.66);
+  color: #2b3666;
+  border-color: rgba(96, 120, 190, 0.22);
+  box-shadow:
+    inset 0 1px 0 #ffffff,
+    0 2px 5px rgba(24, 34, 80, 0.13);
+}
+
+.light .icon-btn:hover,
+.light .nav-arrow-btn:hover,
+.light .due-chip-btn:hover {
+  background-color: #ffffff;
+  color: #18204a;
+}
+
+.light .month-title-btn:hover,
+.light .completed-toggle-btn:hover {
+  background-color: rgba(70, 96, 190, 0.12);
+}
+
+.light .day-btn {
+  color: #18204a;
+}
+
+.light .day-btn.day-outside {
+  color: rgba(48, 60, 112, 0.62);
+}
+
+.light .day-btn:hover {
+  background-color: rgba(255, 255, 255, 0.80);
+  border-color: rgba(96, 120, 190, 0.26);
+  box-shadow: 0 5px 11px rgba(24, 34, 80, 0.20);
+}
+
+.light .day-btn.day-selected {
+  background-color: rgba(82, 110, 230, 0.16);
+  border-color: rgba(60, 92, 214, 0.76);
+  box-shadow: 0 4px 10px rgba(24, 34, 80, 0.16);
+}
+
+.light .section-divider {
+  background-color: rgba(60, 80, 150, 0.18);
+}
+
+.light .agenda-card,
+.light .reminder-row {
+  background-color: rgba(255, 255, 255, 0.58);
+  border-color: rgba(96, 120, 190, 0.17);
+  box-shadow:
+    inset 0 1px 0 #ffffff,
+    0 2px 5px rgba(24, 34, 80, 0.12);
+}
+
+.light .agenda-card:hover,
+.light .reminder-row:hover {
+  background-color: rgba(255, 255, 255, 0.86);
+  border-color: rgba(96, 120, 190, 0.30);
+}
+
+.light .quick-entry,
+.light .theme-switch {
+  background-color: rgba(66, 86, 156, 0.12);
+  border-color: rgba(70, 94, 170, 0.24);
+  box-shadow: inset 0 2px 4px rgba(24, 34, 80, 0.13);
+  color: #18204a;
+}
+
+.light .due-chip-btn {
+  box-shadow: inset 0 1px 0 #ffffff;
+}
+
+.light .quick-entry placeholder,
+.light .quick-entry > text > placeholder {
+  color: #46517f;
+  opacity: 1;
+}
+
+.light .quick-entry:focus-within {
+  border-color: #2a6fd6;
+  box-shadow:
+    inset 0 2px 4px rgba(24, 34, 80, 0.13),
+    0 0 0 2px rgba(42, 111, 214, 0.24);
+}
+
+.light .theme-btn {
+  color: #3c4776;
+}
+
+.light .theme-btn:hover {
+  background-color: rgba(255, 255, 255, 0.55);
+  color: #18204a;
+}
+
+.light .theme-btn.active {
+  background-color: #ffffff;
+  border-color: rgba(96, 120, 190, 0.24);
+  color: #18204a;
+  box-shadow: 0 2px 5px rgba(24, 34, 80, 0.17);
+}
+
+.light .reminder-row check {
+  background-color: rgba(255, 255, 255, 0.80);
+  border-color: rgba(60, 80, 150, 0.62);
+  box-shadow: inset 0 1px 2px rgba(24, 34, 80, 0.14);
+}
+
+.light .reminder-row check:checked {
+  background-image: linear-gradient(145deg, #5266ee, #1a78cc);
+  border-color: rgba(255, 255, 255, 0.60);
+}
+
+.light .reminder-title.completed {
+  color: rgba(48, 60, 112, 0.70);
+}
+
+.light .due-badge {
+  background-color: rgba(70, 96, 190, 0.15);
+  color: #2c3c86;
+}
+
+.light .due-badge.overdue {
+  background-color: rgba(214, 40, 70, 0.14);
+  color: #a3152f;
+}
+
+.light .due-badge.today {
+  background-color: rgba(20, 120, 210, 0.16);
+  color: #0c4f8f;
+}
+
+.light .delete-btn {
+  color: #56618e;
+}
+
+.light .delete-btn:hover {
+  background-color: rgba(214, 40, 70, 0.14);
+  color: #a3152f;
+}
+
+.light .status-banner {
+  color: #0c4f8f;
+}
+
+.light .status-banner.error {
+  color: #a3152f;
+}
+
+.light .lunaria-card button:focus-visible,
+.light .ornament button:focus-visible {
+  outline-color: #2a6fd6;
+}
+
+.light scrollbar slider {
+  background-color: rgba(60, 80, 150, 0.36);
+}
+
 /* Motion is opt-in: the class is only set when the desktop allows animation. */
 .motion button,
 .motion .agenda-card,
@@ -490,6 +756,108 @@ scrollbar slider {
 .motion .add-btn:active,
 .motion .tab-btn:active {
   transform: scale(0.95);
+}
+"""
+
+# Layered over LUNARIA_CSS only where the compositor can blur; without blur,
+# glass this clear would leave text fighting with the wallpaper.
+FROSTED_CSS = """
+/* Frosted glass: GTK asks the compositor to blur whatever is behind these.
+   They are separate from the glass because GTK drops the blur of anything
+   that is rotated in 3D. */
+.frost {
+  backdrop-filter: blur(24px);
+  border-radius: 30px;
+}
+
+.frost.ornament-frost {
+  border-radius: 999px;
+}
+
+.lunaria-card {
+  background-color: rgba(18, 22, 52, 0.56);
+  border-color: rgba(226, 236, 255, 0.30);
+  box-shadow:
+    inset 30px 60px 90px -40px rgba(150, 168, 255, 0.22),
+    inset -20px -60px 90px -40px rgba(8, 11, 32, 0.30),
+    inset 0 1px 0 rgba(255, 255, 255, 0.46),
+    inset 1px 0 0 rgba(255, 255, 255, 0.10),
+    inset 0 -1px 0 rgba(150, 190, 255, 0.14),
+    0 2px 5px rgba(3, 5, 16, 0.24),
+    0 9px 20px rgba(3, 5, 16, 0.32);
+}
+
+.ornament {
+  background-color: rgba(64, 76, 146, 0.66);
+  border-color: rgba(226, 236, 255, 0.38);
+}
+
+.agenda-card,
+.reminder-row {
+  background-color: rgba(214, 226, 255, 0.11);
+  border-color: rgba(226, 236, 255, 0.18);
+}
+
+.agenda-card:hover,
+.reminder-row:hover {
+  background-color: rgba(214, 226, 255, 0.19);
+}
+
+.header-subtitle,
+.weekday-label,
+.section-meta,
+.event-meta,
+.muted-note,
+.completed-toggle-btn {
+  color: rgba(222, 232, 255, 0.92);
+}
+
+.light .lunaria-card {
+  background-color: rgba(241, 246, 255, 0.72);
+  border-color: rgba(255, 255, 255, 0.86);
+  box-shadow:
+    inset 30px 60px 90px -40px rgba(255, 255, 255, 0.60),
+    inset -20px -60px 90px -40px rgba(196, 210, 246, 0.34),
+    inset 0 1px 0 #ffffff,
+    inset 1px 0 0 rgba(255, 255, 255, 0.50),
+    inset 0 -1px 0 rgba(96, 124, 190, 0.12),
+    0 2px 5px rgba(24, 34, 80, 0.14),
+    0 9px 20px rgba(24, 34, 80, 0.22);
+}
+
+.light .ornament {
+  background-color: rgba(255, 255, 255, 0.72);
+  border-color: rgba(255, 255, 255, 0.92);
+}
+
+.light .agenda-card,
+.light .reminder-row {
+  background-color: rgba(255, 255, 255, 0.46);
+  border-color: rgba(255, 255, 255, 0.66);
+}
+
+.light .agenda-card:hover,
+.light .reminder-row:hover {
+  background-color: rgba(255, 255, 255, 0.72);
+}
+
+.light .icon-btn,
+.light .nav-arrow-btn,
+.light .due-chip-btn {
+  background-color: rgba(255, 255, 255, 0.52);
+}
+
+.light .header-subtitle,
+.light .weekday-label,
+.light .section-meta,
+.light .event-meta,
+.light .muted-note,
+.light .completed-toggle-btn {
+  color: #2c365f;
+}
+
+.light .day-btn.day-outside {
+  color: rgba(34, 44, 88, 0.66);
 }
 """
 
@@ -555,12 +923,16 @@ def _format_event_time(ev: CalendarEvent) -> str:
     return start_str
 
 
-def _make_color_badge(hex_color: str, width: int, height: int, rounded: bool = False) -> Gtk.DrawingArea:
+def _make_color_badge(
+    hex_color: str, width: int, height: int, rounded: bool = False, darken: bool = False
+) -> Gtk.DrawingArea:
     area = Gtk.DrawingArea()
     area.set_content_width(width)
     area.set_content_height(height)
 
     rgba = _parse_hex_rgba(hex_color)
+    if darken:  # pastel calendar colours are too faint on light glass
+        rgba = (*(channel * 0.68 for channel in rgba[:3]), rgba[3])
 
     def draw(_da, cr, w, h):
         r, g, b, a = rgba
@@ -863,6 +1235,37 @@ class EdsBackend:
         client.remove_object_sync(uid, None, ECal.ObjModType.ALL, ECal.OperationFlags.NONE, None)
 
 
+def _load_theme() -> str:
+    """Saved theme choice; anything missing or unreadable means "system"."""
+    keyfile = GLib.KeyFile()
+    try:
+        keyfile.load_from_file(str(SETTINGS_FILE), GLib.KeyFileFlags.NONE)
+        theme = keyfile.get_string("appearance", "theme")
+    except GLib.Error:
+        return "system"
+    return theme if theme in THEMES else "system"
+
+
+def _save_theme(theme: str):
+    keyfile = GLib.KeyFile()
+    keyfile.set_string("appearance", "theme", theme)
+    try:
+        SETTINGS_FILE.parent.mkdir(parents=True, exist_ok=True)
+        keyfile.save_to_file(str(SETTINGS_FILE))
+    except (OSError, GLib.Error) as exc:
+        # The choice still applies for this session.
+        print(f"Could not save theme: {exc}", file=sys.stderr)
+
+
+def _interface_settings() -> Gio.Settings | None:
+    """GNOME's interface settings, or None where the schema isn't installed."""
+    source = Gio.SettingsSchemaSource.get_default()
+    schema = source.lookup("org.gnome.desktop.interface", True) if source else None
+    if schema is None or not schema.has_key("color-scheme"):
+        return None
+    return Gio.Settings.new("org.gnome.desktop.interface")
+
+
 def _motion_allowed(settings: Gtk.Settings | None) -> bool:
     """Whether the desktop's accessibility settings permit animation."""
     if settings is None or not settings.get_property("gtk-enable-animations"):
@@ -911,6 +1314,8 @@ class SpatialLayout(Gtk.LayoutManager):
             stage.ornament.allocate(
                 orn_w, orn_h, -1, stage.depth_transform(stage.ornament_rect, ORNAMENT_DEPTH)
             )
+        stage.allocate_frost(stage.plate_frost, stage.plate_rect, 0)
+        stage.allocate_frost(stage.ornament_frost, stage.ornament_rect, ORNAMENT_DEPTH)
         stage.sync_input_region()
 
 
@@ -933,6 +1338,14 @@ class SpatialStage(Gtk.Box):
         # Current and target pose: pointer x/y in -1..1, and hover amount 0..1.
         self._pose = [0.0, 0.0, 0.0]
         self._target = [0.0, 0.0, 0.0]
+        # Flat blur layers that sit behind the glass and follow its outline
+        self.plate_frost = Gtk.Box()
+        self.ornament_frost = Gtk.Box()
+        self.ornament_frost.add_css_class("ornament-frost")
+        for frost in (self.plate_frost, self.ornament_frost):
+            frost.add_css_class("frost")
+            frost.set_can_target(False)
+            self.append(frost)
         self.append(plate)
         self.append(ornament)
         self.set_layout_manager(SpatialLayout())
@@ -975,6 +1388,29 @@ class SpatialStage(Gtk.Box):
             .translate_3d(Graphene.Point3D().init(x - cx, y - cy, depth * hover))
         )
 
+    def frost_rect(self, rect, depth: float) -> tuple[int, int, int, int]:
+        """Largest upright rectangle inside a (possibly tilted) layer."""
+        if self.is_flat():
+            return rect
+        _x, _y, w, h = rect
+        transform = self.depth_transform(rect, depth)
+        corners = []
+        for px, py in ((0, 0), (w, 0), (0, h), (w, h)):
+            b = transform.transform_bounds(Graphene.Rect().init(px, py, 0, 0))
+            corners.append((b.get_x(), b.get_y()))
+        tl, tr, bl, br = corners
+        left, top = math.ceil(max(tl[0], bl[0])), math.ceil(max(tl[1], tr[1]))
+        right, bottom = math.floor(min(tr[0], br[0])), math.floor(min(bl[1], br[1]))
+        return left, top, max(1, right - left), max(1, bottom - top)
+
+    def allocate_frost(self, frost: Gtk.Widget, rect, depth: float):
+        frost.set_child_visible(rect is not None)
+        if rect is None:
+            return
+        x, y, w, h = self.frost_rect(rect, depth)
+        frost.measure(Gtk.Orientation.HORIZONTAL, -1)
+        frost.allocate(w, h, -1, Gsk.Transform.new().translate(Graphene.Point().init(x, y)))
+
     def _on_pointer(self, _controller, x: float, y: float):
         if not self.motion_enabled or self.plate_rect is None:
             return
@@ -1013,16 +1449,22 @@ class SpatialStage(Gtk.Box):
         return False
 
     def do_snapshot(self, snapshot):
+        self.snapshot_child(self.plate_frost, snapshot)
+        self.snapshot_child(self.ornament_frost, snapshot)
         self.snapshot_child(self.plate, snapshot)
         self._draw_highlight(snapshot)
         self.snapshot_child(self.ornament, snapshot)
 
     def _draw_highlight(self, snapshot):
-        """Soft light on the glass that follows the pointer."""
+        """Soft light on the glass that follows the pointer.
+
+        Drawn flat, within the plate's outline: see the note on the sheen in
+        LUNARIA_CSS about gradients and 3D transforms.
+        """
         px, py, hover = self._pose
         if hover <= 0 or self.plate_rect is None:
             return
-        _x, _y, w, h = self.plate_rect
+        x, y, w, h = self.frost_rect(self.plate_rect, 0)
         bounds = Graphene.Rect().init(0, 0, w, h)
         clip = Gsk.RoundedRect()
         clip.init_from_rect(bounds, PLATE_RADIUS)
@@ -1033,7 +1475,7 @@ class SpatialStage(Gtk.Box):
             stop.color = Gdk.RGBA(red=0.80, green=0.88, blue=1.0, alpha=alpha)
             stops.append(stop)
         snapshot.save()
-        snapshot.transform(self.depth_transform(self.plate_rect, 0))
+        snapshot.translate(Graphene.Point().init(x, y))
         snapshot.push_rounded_clip(clip)
         centre = Graphene.Point().init((px + 1) / 2 * w, (py + 1) / 2 * h)
         snapshot.append_radial_gradient(bounds, centre, 190, 190, 0, 1, stops)
@@ -1084,9 +1526,12 @@ class LunariaCalendarWindow(Gtk.ApplicationWindow):
         self.due_mode = 0  # 0: Today, 1: Tomorrow, 2: Selected day, 3: No date
         self._busy_refresh = False
         self._today = today
+        self.theme = _load_theme()
+        self.is_light = False
 
         self._build_ui()
         self._watch_motion_settings()
+        self._watch_system_theme()
         self._reload_all_async(refresh_remote=True)
 
         GLib.timeout_add_seconds(AUTO_REFRESH_SECONDS, self._on_auto_refresh)
@@ -1156,6 +1601,26 @@ class LunariaCalendarWindow(Gtk.ApplicationWindow):
         rem_overlay.set_child(self.rem_tab_btn)
         rem_overlay.add_overlay(self.rem_badge)
         self.ornament.append(rem_overlay)
+
+        self.theme_btn = Gtk.Button.new_from_icon_name("weather-clear-night-symbolic")
+        self.theme_btn.add_css_class("tab-btn")
+        self.theme_btn.connect("clicked", self._on_toggle_theme_switch)
+        self.ornament.append(self.theme_btn)
+
+        # Theme switch: opened from the ornament
+        self.theme_switch = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=3)
+        self.theme_switch.set_homogeneous(True)
+        self.theme_switch.add_css_class("theme-switch")
+        self.theme_switch.set_visible(False)
+        self.body_box.append(self.theme_switch)
+        self.theme_choice_btns = {}
+        for theme in THEMES:
+            btn = Gtk.Button(label=theme.capitalize())
+            btn.add_css_class("theme-btn")
+            btn.connect("clicked", lambda _b, choice=theme: self._set_theme(choice))
+            self.theme_switch.append(btn)
+            self.theme_choice_btns[theme] = btn
+        self.theme_choice_btns["system"].set_tooltip_text("Follow the GNOME light/dark setting")
 
         self.stage = SpatialStage(card, self.ornament)
         self.set_child(self.stage)
@@ -1296,6 +1761,53 @@ class LunariaCalendarWindow(Gtk.ApplicationWindow):
                 if settings.find_property(prop) is not None:
                     settings.connect(f"notify::{prop}", lambda *_a: self._apply_motion_settings())
         self._apply_motion_settings()
+
+    def _watch_system_theme(self):
+        self._interface = _interface_settings()
+        if self._interface is not None:
+            self._interface.connect("changed::color-scheme", lambda *_a: self._apply_theme())
+        self._apply_theme()
+
+    def _on_toggle_theme_switch(self, _btn):
+        self.theme_switch.set_visible(not self.theme_switch.get_visible())
+
+    def _set_theme(self, theme: str):
+        self.theme = theme
+        _save_theme(theme)
+        self._apply_theme()
+
+    def _apply_theme(self):
+        if self.theme == "system":
+            # Without GNOME's setting, keep the widget's original dark look.
+            self.is_light = (
+                self._interface is not None
+                and self._interface.get_string("color-scheme") != "prefer-dark"
+            )
+        else:
+            self.is_light = self.theme == "light"
+
+        if self.is_light:
+            self.add_css_class("light")
+        else:
+            self.remove_css_class("light")
+
+        for theme, btn in self.theme_choice_btns.items():
+            chosen = theme == self.theme
+            if chosen:
+                btn.add_css_class("active")
+            else:
+                btn.remove_css_class("active")
+            btn.update_property(
+                [Gtk.AccessibleProperty.LABEL],
+                [f"{theme.capitalize()} theme{', selected' if chosen else ''}"],
+            )
+        self.theme_btn.set_icon_name(
+            "weather-clear-symbolic" if self.is_light else "weather-clear-night-symbolic"
+        )
+        name = f"Theme · {self.theme.capitalize()}"
+        self.theme_btn.set_tooltip_text(name)
+        self.theme_btn.update_property([Gtk.AccessibleProperty.LABEL], [name])
+        self._render_calendar()  # event dots are coloured per theme
 
     def _apply_motion_settings(self):
         allowed = _motion_allowed(Gtk.Settings.get_default())
@@ -1493,7 +2005,7 @@ class LunariaCalendarWindow(Gtk.ApplicationWindow):
                 for col in seen_colors:
                     # Event colours can vanish against the blue "today" tile.
                     dot = "#ffffff" if day == today else col
-                    dots.append(_make_color_badge(dot, 4, 4, rounded=True))
+                    dots.append(_make_color_badge(dot, 4, 4, rounded=True, darken=self.is_light and day != today))
                 inner.append(dots)
 
                 count = len(day_events)
@@ -1551,7 +2063,7 @@ class LunariaCalendarWindow(Gtk.ApplicationWindow):
         row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         row.add_css_class("agenda-card")
 
-        bar = _make_color_badge(ev.color, 3, 28, rounded=False)
+        bar = _make_color_badge(ev.color, 3, 28, rounded=False, darken=self.is_light)
         bar.set_valign(Gtk.Align.FILL)
         row.append(bar)
 
@@ -1779,22 +2291,46 @@ class LunariaCalendarWindow(Gtk.ApplicationWindow):
         threading.Thread(target=worker, daemon=True).start()
 
 
+def _blur_supported(display: Gdk.Display | None) -> bool:
+    """Whether GTK and the compositor can both blur behind a window."""
+    if display is None or (Gtk.get_major_version(), Gtk.get_minor_version()) < (4, 24):
+        return False
+    if display.__gtype__.name != "GdkWaylandDisplay":
+        return False
+    # This GDK function isn't exposed to Python, so call it directly. Any
+    # surprise here just means keeping the solid glass.
+    try:
+        query = ctypes.CDLL("libgtk-4.so.1").gdk_wayland_display_query_registry
+        query.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+        query.restype = ctypes.c_int
+        get_pointer = ctypes.pythonapi.PyCapsule_GetPointer
+        get_pointer.argtypes = [ctypes.py_object, ctypes.c_char_p]
+        get_pointer.restype = ctypes.c_void_p
+        return bool(query(get_pointer(display.__gpointer__, None), b"ext_background_effect_manager_v1"))
+    except (AttributeError, OSError, ValueError):
+        return False
+
+
 def _install_css() -> list[str]:
     errors: list[str] = []
-    provider = Gtk.CssProvider()
 
     def on_error(_prov, section, err):
         errors.append(f"line {section.get_start_line() + 1}: {err.message}")
 
-    provider.connect("parsing-error", on_error)
-    provider.load_from_data(LUNARIA_CSS.encode("utf-8"))
     display = Gdk.Display.get_default()
-    if display is not None:
-        Gtk.StyleContext.add_provider_for_display(
-            display,
-            provider,
-            Gtk.STYLE_PROVIDER_PRIORITY_USER + 10,
-        )
+    sheets = [LUNARIA_CSS]
+    if _blur_supported(display):
+        sheets.append(FROSTED_CSS)
+    for offset, css in enumerate(sheets):
+        provider = Gtk.CssProvider()
+        provider.connect("parsing-error", on_error)
+        provider.load_from_data(css.encode("utf-8"))
+        if display is not None:
+            Gtk.StyleContext.add_provider_for_display(
+                display,
+                provider,
+                Gtk.STYLE_PROVIDER_PRIORITY_USER + 10 + offset,
+            )
     return errors
 
 
@@ -1802,6 +2338,7 @@ def _run_self_test() -> int:
     Gtk.init()
     css_errors = _install_css()
     print(f"CSS errors: {len(css_errors)}")
+    print(f"Frosted glass: {'on' if _blur_supported(Gdk.Display.get_default()) else 'off (no compositor blur)'}")
     for e in css_errors:
         print("  CSS ERROR:", e)
 

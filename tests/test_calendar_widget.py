@@ -2,19 +2,25 @@
 
 import importlib.util
 from datetime import date, datetime, timedelta
+import os
 from pathlib import Path
+import re
 import sys
+import tempfile
 import threading
 import time
 import unittest
 from unittest import mock
+
+# Settings changed by these tests must never reach the real desktop.
+os.environ["GSETTINGS_BACKEND"] = "memory"
 
 WIDGET = Path(__file__).parents[1] / "extensions/lunaria-calendar-widget@kevin.local/widget.py"
 spec = importlib.util.spec_from_file_location("lunaria_widget", WIDGET)
 w = importlib.util.module_from_spec(spec)
 sys.modules["lunaria_widget"] = w
 spec.loader.exec_module(w)
-from gi.repository import GLib, Graphene, Gtk, ICalGLib  # noqa: E402
+from gi.repository import Gio, GLib, Graphene, Gtk, ICalGLib  # noqa: E402
 
 TODAY = date.today()
 
@@ -134,6 +140,13 @@ class WindowCase(unittest.TestCase):
             WindowCase.app.register(None)
 
     def setUp(self):
+        config = tempfile.TemporaryDirectory()
+        self.addCleanup(config.cleanup)
+        patch = mock.patch.object(w, "SETTINGS_FILE", Path(config.name) / "widget" / "settings.ini")
+        patch.start()
+        self.addCleanup(patch.stop)
+        self.interface = Gio.Settings.new("org.gnome.desktop.interface")
+        self.interface.set_string("color-scheme", "prefer-dark")
         with mock.patch.object(w, "EdsBackend", FakeBackend):
             self.win = w.LunariaCalendarWindow(self.app)
         self.win.present()
@@ -152,6 +165,14 @@ class WindowCase(unittest.TestCase):
 class Behaviour(WindowCase):
     def test_css_is_valid(self):
         self.assertEqual(self.css_errors, [])
+
+    def test_frosted_css_is_only_used_with_compositor_blur(self):
+        for supported, sheets in ((True, 2), (False, 1)):
+            with mock.patch.object(w, "_blur_supported", return_value=supported), \
+                    mock.patch.object(w.Gtk.StyleContext, "add_provider_for_display") as add:
+                self.assertEqual(w._install_css(), [])
+            self.assertEqual(add.call_count, sheets)
+        self.assertFalse(w._blur_supported(None))
 
     def test_month_navigation_wraps_the_year(self):
         self.win.view_year, self.win.view_month = 2026, 12
@@ -233,6 +254,90 @@ class Behaviour(WindowCase):
         self.assertEqual(got, [TODAY, TODAY + timedelta(days=1), self.win.selected_date, None])
 
 
+class Theme(WindowCase):
+    def is_light(self):
+        self.assertEqual(self.win.is_light, self.win.has_css_class("light"))
+        return self.win.is_light
+
+    def chosen(self):
+        return [n for n, b in self.win.theme_choice_btns.items() if b.has_css_class("active")]
+
+    def test_defaults_to_system(self):
+        self.assertEqual((self.win.theme, self.chosen()), ("system", ["system"]))
+        self.assertFalse(self.is_light())
+
+    def test_system_follows_gnome_live(self):
+        for scheme, light in (("default", True), ("prefer-dark", False), ("prefer-light", True)):
+            self.interface.set_string("color-scheme", scheme)
+            self.assertTrue(spin(lambda: self.win.is_light == light), scheme)
+            self.is_light()
+
+    def test_explicit_choice_ignores_gnome(self):
+        self.win.theme_choice_btns["light"].emit("clicked")
+        self.assertTrue(self.is_light())
+        self.win.theme_choice_btns["dark"].emit("clicked")
+        self.interface.set_string("color-scheme", "prefer-light")
+        spin(timeout=0.1)
+        self.assertFalse(self.is_light())
+        self.assertEqual(self.chosen(), ["dark"])
+        self.win.theme_choice_btns["system"].emit("clicked")
+        self.assertTrue(self.is_light())
+
+    def test_choice_survives_restart(self):
+        for theme in w.THEMES:
+            self.win.theme_choice_btns[theme].emit("clicked")
+            self.assertEqual(w._load_theme(), theme)
+        self.win.theme_choice_btns["light"].emit("clicked")
+        with mock.patch.object(w, "EdsBackend", FakeBackend):
+            again = w.LunariaCalendarWindow(self.app)
+        self.assertTrue(again.has_css_class("light"))
+        spin(lambda: not again._busy_refresh)
+        again.destroy()
+
+    def test_damaged_settings_fall_back_to_system(self):
+        w.SETTINGS_FILE.parent.mkdir(parents=True, exist_ok=True)
+        for text in ("", "garbage", "[appearance]\ntheme=neon\n", "[appearance]\n"):
+            w.SETTINGS_FILE.write_text(text)
+            self.assertEqual(w._load_theme(), "system")
+
+    def test_unwritable_settings_still_apply_the_theme(self):
+        with mock.patch.object(w, "SETTINGS_FILE", Path("/proc/nope/settings.ini")):
+            self.win.theme_choice_btns["light"].emit("clicked")
+        self.assertTrue(self.is_light())
+
+    def test_switch_opens_and_closes_without_moving_the_ornament(self):
+        before, height = self.stage.ornament_rect, self.win.get_height()
+        self.win.theme_btn.emit("clicked")
+        self.assertTrue(spin(lambda: self.win.get_height() > height))
+        self.assertEqual(self.stage.ornament_rect, before)
+        self.win.theme_btn.emit("clicked")
+        self.assertTrue(spin(lambda: self.win.get_height() == height))
+
+    def test_text_is_readable_in_both_themes(self):
+        """WCAG AA (4.5:1): light glass over black, dark glass over a bright wallpaper."""
+        def lum(c):
+            c = [v / 12.92 if v <= 0.04045 else ((v + 0.055) / 1.055) ** 2.4 for v in c]
+            return 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]
+
+        labels = (self.win.header_date_label, self.win.header_sub_label,
+                  self.win.agenda_title_label, self.win.agenda_count_label)
+        # Plate colour from the stylesheet, ignoring the sheen on top.
+        if w._blur_supported(self.win.get_display()):
+            plates = {"dark": ((18, 22, 52), 0.56), "light": ((241, 246, 255), 0.72)}
+        else:
+            plates = {"dark": ((17, 21, 46), 0.80), "light": ((238, 243, 255), 0.88)}
+        for theme, (rgb, alpha) in plates.items():
+            self.win.theme_choice_btns[theme].emit("clicked")
+            spin(timeout=0.4)
+            wall = 0.6 if theme == "dark" else 0.0
+            back = [v / 255 * alpha + wall * (1 - alpha) for v in rgb]
+            for label in labels:
+                c = label.get_color()
+                front = [v * c.alpha + b * (1 - c.alpha) for v, b in zip((c.red, c.green, c.blue), back)]
+                hi, lo = sorted((lum(front), lum(back)), reverse=True)
+                self.assertGreaterEqual((hi + 0.05) / (lo + 0.05), 4.5, f"{theme}: {label.get_text()}")
+
+
 class Spatial(WindowCase):
     def tilt(self, x, y):
         self.stage.set_motion_enabled(True)
@@ -285,6 +390,28 @@ class Spatial(WindowCase):
                 self.assertGreaterEqual(min(b.get_x(), b.get_y()), 0)
                 self.assertLessEqual(b.get_x() + b.get_width(), self.win.get_width())
                 self.assertLessEqual(b.get_y() + b.get_height(), self.win.get_height())
+
+    def test_frost_stays_flat_and_inside_the_glass(self):
+        layers = ((self.stage.plate_frost, self.stage.plate), (self.stage.ornament_frost, self.stage.ornament))
+        for frost, glass in layers:
+            self.assertTrue(frost.compute_bounds(self.win)[1].equal(glass.compute_bounds(self.win)[1]))
+        for corner in ((0, 0), (900, 0), (0, 900), (900, 900)):
+            self.tilt(*corner)
+            for frost, glass in layers:
+                f, g = frost.compute_bounds(self.win)[1], glass.compute_bounds(self.win)[1]
+                self.assertTrue(g.contains_rect(f))
+                self.assertLess(g.get_width() - f.get_width(), 24)
+                self.assertLess(g.get_height() - f.get_height(), 24)
+                # Only a translation: that is what keeps the blur alive.
+                ok, matrix = frost.compute_transform(self.win)
+                self.assertTrue(ok and matrix.is_2d())
+
+    def test_tilted_layers_have_no_gradients(self):
+        """GTK seams rounded gradients under 3D transforms."""
+        for sheet in (w.LUNARIA_CSS, w.FROSTED_CSS):
+            for selectors, body in re.findall(r"([^{}]+)\{([^{}]*)\}", sheet):
+                if re.search(r"\.(lunaria-card|ornament)\s*(,|$)", selectors.strip()):
+                    self.assertNotIn("gradient", body, selectors)
 
     def test_reduced_motion_disables_tilt(self):
         settings = Gtk.Settings.get_default()
