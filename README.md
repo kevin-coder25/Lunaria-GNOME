@@ -38,11 +38,11 @@
   <tr>
     <td align="center" width="50%">
       <img src="assets/screenshots/desktop-widget-hero.jpg" alt="Desktop with Google Calendar & Reminders Widget"/>
-      <br/><sub><b>Cosmic Desktop & Calendar Widget</b> — top-right Google Calendar & Reminders widget with macOS 27 icons</sub>
+      <br/><sub><b>Cosmic Desktop & Calendar Widget</b> — floating spatial Google Calendar & Reminders widget with macOS 27 icons</sub>
     </td>
     <td align="center" width="50%">
-      <img src="assets/screenshots/notifications-dark-glass.jpg" alt="Dark Glass Calendar, Media & Notifications Popover"/>
-      <br/><sub><b>Dark Glass Notifications & Media</b> — translucent notification center, media player, calendar & weather</sub>
+      <img src="assets/screenshots/notifications-dark-glass.jpg" alt="Dark Glass Calendar & Notifications Popover"/>
+      <br/><sub><b>Dark Glass Notifications</b> — translucent notification center & calendar beside the desktop widget</sub>
     </td>
   </tr>
   <tr>
