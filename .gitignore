@@ -2,12 +2,23 @@
 __pycache__/
 *.py[cod]
 *$py.class
+.venv/
+venv/
+
+# Test output
+.pytest_cache/
+.coverage
+htmlcov/
+*.log
 
 # Archives & backups
 *.tar.gz
 *.tar.xz
 *.zip
 backups/
+*.bak
+*.orig
+*-before-*/
 tmp/
 
 # Icon caches
@@ -18,6 +29,10 @@ icon-theme.cache
 *~
 .vscode/
 .idea/
+
+# Local secrets
+.env
+.env.*
 
 # Personal GTK bookmarks
 gtk-config/gtk-3.0/bookmarks
