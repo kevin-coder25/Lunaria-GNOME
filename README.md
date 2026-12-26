@@ -27,7 +27,7 @@
 | **Unified GTK3 & GTK4 Configs** | [`gtk-config/`](gtk-config/) | Consistent cosmic glass styling across libadwaita, raw GTK4, and non-CSD GTK3 apps (including dark-mode `menubar`/`toolbar` contrast for tools like `virt-manager`) |
 | **macOS Genie Window Animations** | [`extensions/lunaria-window-animations@kevin.local/`](extensions/lunaria-window-animations@kevin.local/) | Custom `Clutter.DeformEffect` Genie minimize/unminimize + `360ms` `EASE_OUT_EXPO` maximize/unmaximize, synced seamlessly with rounded window corner borders |
 | **macOS Wave Dock Zoom** | [`extensions/lunaria-dock-zoom@kevin.local/`](extensions/lunaria-dock-zoom@kevin.local/) | Smooth wave-style icon magnification on hover for Dash to Dock |
-| **Calendar & Reminders Widget** | [`extensions/lunaria-calendar-widget@kevin.local/`](extensions/lunaria-calendar-widget@kevin.local/) | Top-right Wayland desktop widget (`Meta.WindowType.DESKTOP`) powered by GTK4 + Evolution Data Server with live **Google Calendar** and two-way **Google Tasks** reminders, plus a **Light / Dark / System** theme switch and real frosted-glass blur (GNOME 51 with GTK 4.24+; solid glass elsewhere) |
+| **Google Calendar & Reminder Widget** | [`extensions/lunaria-calendar-widget@kevin.local/`](extensions/lunaria-calendar-widget@kevin.local/) | Top-right Wayland desktop widget (`Meta.WindowType.DESKTOP`) powered by GTK4 + Evolution Data Server with live **Google Calendar** and two-way **Google Tasks** reminders, plus a **Light / Dark / System** theme switch and real frosted-glass blur (GNOME 51 with GTK 4.24+; solid glass elsewhere) |
 | **macOS 27 Golden Gate Icons** | [`scripts/install-icons.sh`](scripts/install-icons.sh) | Automated installer for Standard, Light, and Dark variants with Fedora GNOME fallback (`Adwaita,hicolor,breeze`) and custom app symlinks |
 
 ---
@@ -135,7 +135,7 @@ Lunaria-GNOME/
 
 ## 💡 Tips & Troubleshooting
 
-- **Google Calendar & Reminders Widget**: Connect your Google account in **GNOME Settings → Online Accounts**. The widget syncs your Google Calendars and **Google Tasks** (`My Tasks`) automatically every 5 minutes via Evolution Data Server—no extra OAuth setup required.
+- **Google Calendar & Reminder Widget**: Click the person button on the widget, then **Add Google account**, and sign in through GNOME Settings (Online Accounts). The widget syncs your Google Calendars and **Google Tasks** (`My Tasks`) automatically every 5 minutes via Evolution Data Server—no extra OAuth setup required.
 - **GTK3 Toolbar Contrast**: Keep **`macOS-GoldenGate-dark`** selected in **GNOME Tweaks** when using dark mode so toolbar action icons (e.g., `virt-manager`) render in bright ink.
 - **Animations Disabled?**: Verify reduced motion is off:
   ```bash

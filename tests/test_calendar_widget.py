@@ -1,6 +1,8 @@
 """Tests for the calendar widget. Uses a fake backend: no real account is touched."""
 
+import base64
 import importlib.util
+import io
 from datetime import date, datetime, timedelta
 import os
 from pathlib import Path
@@ -20,9 +22,12 @@ spec = importlib.util.spec_from_file_location("lunaria_widget", WIDGET)
 w = importlib.util.module_from_spec(spec)
 sys.modules["lunaria_widget"] = w
 spec.loader.exec_module(w)
-from gi.repository import Gio, GLib, Graphene, Gtk, ICalGLib  # noqa: E402
+from gi.repository import Gdk, Gio, GLib, Graphene, Gtk, ICalGLib  # noqa: E402
 
 TODAY = date.today()
+PNG = base64.b64decode(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
+)
 
 
 def event(day=TODAY, name="Standup"):
@@ -67,6 +72,34 @@ class FakeBackend:
         self.items = [i for i in self.items if i.uid != uid]
 
 
+class FakeAccounts:
+    initial = ["one@example.com"]
+
+    def __init__(self, on_changed, on_picture):
+        self.on_changed = on_changed
+        self.on_picture = on_picture
+        self.pictures = {}
+        self.calls = []
+        self.error = None
+        self.accounts = []
+        GLib.idle_add(self.set, self.initial)
+
+    def set(self, emails):
+        self.accounts = [w.GoogleAccount(f"id-{e}", e, "Connected") for e in emails]
+        self.on_changed()
+
+    def load_pictures(self):
+        pass
+
+    def add(self, on_error):
+        self.calls.append("add")
+        if self.error:
+            on_error(self.error)
+
+    def manage(self, account_id, on_error):
+        self.calls.append(account_id)
+
+
 def spin(until=None, timeout=3.0):
     ctx, end = GLib.MainContext.default(), time.monotonic() + timeout
     while time.monotonic() < end:
@@ -107,7 +140,7 @@ class PureLogic(unittest.TestCase):
                 callback(comp, ICalGLib.Time.new_from_string(start), ICalGLib.Time.new_from_string(end))
 
         backend = w.EdsBackend()
-        backend._connect_calendars = lambda: [("u", Client(), "Work", "#fff")]
+        backend._connect_calendars = lambda _c: [("u", Client(), "Work", "#fff")]
         return backend.fetch_month_and_upcoming(2026, 3)[0]
 
     def test_multi_day_timed_event_shows_on_every_day(self):
@@ -147,6 +180,9 @@ class WindowCase(unittest.TestCase):
         self.addCleanup(patch.stop)
         self.interface = Gio.Settings.new("org.gnome.desktop.interface")
         self.interface.set_string("color-scheme", "prefer-dark")
+        accounts = mock.patch.object(w, "GoogleAccounts", FakeAccounts)
+        accounts.start()
+        self.addCleanup(accounts.stop)
         with mock.patch.object(w, "EdsBackend", FakeBackend):
             self.win = w.LunariaCalendarWindow(self.app)
         self.win.present()
@@ -252,6 +288,217 @@ class Behaviour(WindowCase):
             got.append(self.win._resolve_due_date())
             self.win.due_chip_btn.emit("clicked")
         self.assertEqual(got, [TODAY, TODAY + timedelta(days=1), self.win.selected_date, None])
+
+
+class TimeLimits(unittest.TestCase):
+    """A service that never answers must not block the widget forever."""
+
+    class HungClient:
+        def wait(self, cancellable):
+            done = threading.Event()
+            cancellable.connect(lambda *_a: done.set())
+            if not done.wait(10):
+                raise AssertionError("call had no time limit")
+            cancellable.set_error_if_cancelled()
+
+        def refresh_sync(self, cancellable):
+            self.wait(cancellable)
+
+        def generate_instances_sync(self, _s, _e, _cancellable, _cb):
+            time.sleep(5)  # like libecal, it ignores the cancellable
+
+        def get_object_list_as_comps_sync(self, _q, cancellable):
+            self.wait(cancellable)
+
+        def create_object_sync(self, _comp, _flags, cancellable):
+            self.wait(cancellable)
+
+        def get_object_sync(self, _uid, _rid, cancellable):
+            self.wait(cancellable)
+
+        def remove_object_sync(self, _uid, _rid, _mod, _flags, cancellable):
+            self.wait(cancellable)
+
+    def test_every_call_gives_up(self):
+        backend, client = w.EdsBackend(), self.HungClient()
+        backend._connect_calendars = lambda _c: [("u", client, "Work", "#fff")]
+        backend._connect_task_lists = lambda _c: [("t", client, "Tasks", "gtasks")]
+        backend._task_clients["t"] = client
+        backend._primary_task_uid = "t"
+        with mock.patch.object(w, "LOCAL_LIMIT_SECONDS", 0.1), mock.patch.object(w, "REMOTE_LIMIT_SECONDS", 0.1):
+            for call in (
+                lambda: backend.fetch_month_and_upcoming(2026, 3),
+                backend.fetch_reminders,
+                backend.refresh_remote,
+                lambda: backend.add_reminder("x", None),
+                lambda: backend.toggle_reminder("t", "a", True),
+                lambda: backend.delete_reminder("t", "a"),
+            ):
+                started = time.monotonic()
+                self.assertRaises(TimeoutError, call)
+                self.assertLess(time.monotonic() - started, 2)
+
+    def test_restarted_service_is_reopened(self):
+        class Dead:
+            def get_object_list_as_comps_sync(self, _q, _c):
+                raise GLib.Error("gone")
+
+        class Alive:
+            def get_object_list_as_comps_sync(self, _q, _c):
+                return True, []
+
+        backend = w.EdsBackend()
+        backend._task_clients["t"] = Dead()
+        backend._primary_task_uid = "t"
+
+        def connect(_cancellable):
+            client = backend._task_clients.setdefault("t", Alive())
+            return [("t", client, "My Tasks", "gtasks")]
+
+        backend._connect_task_lists = connect
+        self.assertEqual(backend.fetch_reminders(), ([], "My Tasks (Google Tasks)"))
+
+
+class StaysResponsive(WindowCase):
+    def test_saved_events_show_before_google_answers(self):
+        backend = self.win.backend
+        backend.gate.clear()
+        backend.items.append(w.ReminderItem("z", "l", "My Tasks", "gtasks", "Local", False, None))
+        self.win.refresh_btn.emit("clicked")
+        self.assertTrue(spin(lambda: any(r.uid == "z" for r in self.win.reminders)))
+        self.assertTrue(self.win._busy_refresh)
+        backend.gate.set()
+        self.assertTrue(spin(lambda: not self.win._busy_refresh))
+
+    def test_refresh_during_a_sync_runs_afterwards(self):
+        backend = self.win.backend
+        backend.gate.clear()
+        self.win.refresh_btn.emit("clicked")
+        spin(lambda: len(backend.requested) >= 3)
+        before = len(backend.requested)
+        self.win.refresh_btn.emit("clicked")
+        backend.gate.set()
+        self.assertTrue(spin(lambda: len(backend.requested) >= before + 3 and not self.win._busy_refresh))
+
+    def test_lost_sync_is_abandoned(self):
+        old = self.win.backend
+        old.gate.clear()
+        self.win.refresh_btn.emit("clicked")
+        with mock.patch.object(w, "ABANDON_SYNC_SECONDS", 0), mock.patch.object(w, "EdsBackend", FakeBackend):
+            self.win.refresh_btn.emit("clicked")
+        self.assertIsNot(self.win.backend, old)
+        self.assertTrue(spin(lambda: not self.win._busy_refresh))
+        self.win.header_sub_label.set_text("marker")
+        old.gate.set()
+        spin(timeout=0.3)
+        self.assertEqual(self.win.header_sub_label.get_text(), "marker")
+
+    def test_unchanged_sync_keeps_the_day_buttons(self):
+        before = self.day_buttons()
+        self.win.refresh_btn.emit("clicked")
+        self.assertTrue(spin(lambda: not self.win._busy_refresh))
+        self.assertEqual(self.day_buttons(), before)
+
+    def test_selecting_a_day_keeps_buttons_and_moves_the_mark(self):
+        before = self.day_buttons()
+        day = date(TODAY.year, TODAY.month, 15 if TODAY.day != 15 else 16)
+        self.win._day_btns[day].emit("clicked")
+        self.assertEqual(self.day_buttons(), before)
+        marked = [d for d, b in self.win._day_btns.items() if b.has_css_class("day-selected")]
+        self.assertEqual(marked, [day])
+
+    def test_older_sync_does_not_undo_an_edit(self):
+        win, backend = self.win, self.win.backend
+        stale = backend.fetch_reminders()
+        rev = win._reminder_rev
+        win._on_toggle_reminder(next(r for r in win.reminders if r.uid == "b"), True)
+        self.assertTrue(spin(lambda: not win._reminder_ops))
+        win._apply_sync(win._sync_id, False, (1999, 1), rev, ({}, [], 2, *stale))
+        self.assertTrue(next(r for r in win.reminders if r.uid == "b").completed)
+
+    def test_failed_edit_is_undone_even_during_a_sync(self):
+        win, backend = self.win, self.win.backend
+        backend.gate.clear()
+        win.refresh_btn.emit("clicked")
+        with mock.patch.object(backend, "toggle_reminder", side_effect=RuntimeError("no")):
+            win._on_toggle_reminder(next(r for r in win.reminders if r.uid == "b"), True)
+            self.assertTrue(spin(lambda: not win._reminder_ops))
+        backend.gate.set()
+        self.assertTrue(spin(lambda: not win._busy_refresh))
+        self.assertFalse(next(r for r in win.reminders if r.uid == "b").completed)
+
+    def test_broken_task_list_does_not_hide_the_calendar(self):
+        self.win.view_year, self.win.view_month = 2030, 5
+        with mock.patch.object(self.win.backend, "fetch_reminders", side_effect=RuntimeError("no tasks")):
+            self.win.refresh_btn.emit("clicked")
+            self.assertTrue(spin(lambda: not self.win._busy_refresh))
+        self.assertIn(date(2030, 5, 15), self.win.events_by_day)
+        self.assertEqual(len(self.win.reminders), 3)
+
+
+class Accounts(WindowCase):
+    def texts(self):
+        return [x.get_text() for x in walk(self.win.account_panel) if isinstance(x, Gtk.Label)]
+
+    def test_panel_opens_from_the_ornament_and_lists_accounts(self):
+        self.assertFalse(self.win.account_panel.get_visible())
+        self.win.account_btn.emit("clicked")
+        self.assertTrue(self.win.account_panel.get_visible())
+        self.assertIn("one@example.com", self.texts())
+        self.assertIn("Add another Google account", self.texts())
+
+    def test_no_account_shows_panel_until_one_is_connected(self):
+        self.win.google.set([])
+        self.assertTrue(self.win.account_panel.get_visible())
+        self.assertIn("Add Google account", self.texts())
+        self.win.google.set(["new@example.com"])
+        self.assertFalse(self.win.account_panel.get_visible())
+
+    def test_add_and_manage(self):
+        self.win.add_account_btn.emit("clicked")
+        manage = next(b for b in walk(self.win.account_list) if isinstance(b, Gtk.Button))
+        manage.emit("clicked")
+        self.assertEqual(self.win.google.calls, ["add", "id-one@example.com"])
+
+    def test_error_is_shown(self):
+        self.win.google.error = "no Settings"
+        self.win.add_account_btn.emit("clicked")
+        self.assertIn("no Settings", self.win.account_status_label.get_text())
+
+    def test_profile_picture_replaces_the_icon(self):
+        def avatars():
+            return [x for root in (self.win.account_btn, self.win.account_list)
+                    for x in walk(root) if isinstance(x, Gtk.Image)]
+
+        self.assertEqual([a.get_icon_name() for a in avatars()], ["avatar-default-symbolic"] * 2)
+        ornament = self.stage.ornament_rect
+        texture = Gdk.MemoryTexture.new(96, 96, Gdk.MemoryFormat.R8G8B8, GLib.Bytes.new(b"\x80" * 96 * 96 * 3), 288)
+        self.win.google.pictures["id-one@example.com"] = texture
+        self.win.google.on_picture()
+        self.assertEqual([a.get_paintable() for a in avatars()], [texture] * 2)
+        spin(timeout=0.3)
+        self.assertEqual(self.stage.ornament_rect, ornament)
+
+    def test_token_is_only_sent_to_google_api(self):
+        sent = []
+
+        def urlopen(request, timeout):
+            sent.append(request)
+            return io.BytesIO(b'{"picture": "https://example.com/p"}' if len(sent) == 1 else PNG)
+
+        with mock.patch.object(w.urllib.request, "urlopen", urlopen):
+            self.assertEqual(w._fetch_profile_picture("secret").get_width(), 1)
+        self.assertEqual(sent[0].full_url, w.USERINFO_URL)
+        self.assertEqual(sent[1], "https://example.com/p")
+
+    def test_new_calendars_trigger_one_sync(self):
+        with mock.patch.object(w, "SOURCES_SETTLE_MS", 50):
+            before = len(self.win.backend.requested)
+            for _ in range(5):
+                self.win.backend.on_sources_changed()
+            spin(timeout=0.5)
+        # One sync reads twice: what is stored locally, then what Google sent.
+        self.assertEqual(len(self.win.backend.requested), before + 2)
 
 
 class Theme(WindowCase):

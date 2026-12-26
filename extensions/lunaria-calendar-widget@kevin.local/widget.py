@@ -1,15 +1,19 @@
 #!/usr/bin/env python3
-"""Lunaria Calendar & Reminders Desktop Widget (GTK4 + Evolution Data Server)."""
+"""Google Calendar & Reminder Widget (GTK4 + Evolution Data Server)."""
 
 import calendar
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 import ctypes
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta
+import json
 import math
 from pathlib import Path
 import sys
 import threading
 import time
+import urllib.request
 
 import cairo
 import gi
@@ -23,6 +27,12 @@ gi.require_version("Gsk", "4.0")
 gi.require_version("Gtk", "4.0")
 
 from gi.repository import ECal, EDataServer, Gdk, Gio, GLib, Graphene, Gsk, Gtk, ICalGLib, Pango
+
+try:
+    gi.require_version("Goa", "1.0")
+    from gi.repository import Goa
+except (ImportError, ValueError):
+    Goa = None
 
 
 # Scene geometry (px). The margins around the plate leave room for its shadow.
@@ -42,8 +52,22 @@ MAX_TILT = 2.4  # degrees
 ORNAMENT_DEPTH = 26
 TILT_SPEED = 11.0
 
+APP_NAME = "Google Calendar & Reminder Widget"
+
 AUTO_REFRESH_SECONDS = 300
+SOURCES_SETTLE_MS = 2000  # a new account adds its calendars one by one
 CLOCK_TICK_SECONDS = 60
+HEARTBEAT_SECONDS = 10
+HEARTBEAT = "@heartbeat"  # extension.js restarts the widget when these stop
+
+# The calendar services wait forever by default, so every call gets a limit.
+LOCAL_LIMIT_SECONDS = 15
+REMOTE_LIMIT_SECONDS = 25
+ABANDON_SYNC_SECONDS = 90
+DONT_WAIT_FOR_ONLINE = 0xFFFFFFFF  # open calendars from the local cache at once
+
+USERINFO_URL = "https://www.googleapis.com/oauth2/v2/userinfo"
+MAX_PICTURE_BYTES = 5_000_000
 
 THEMES = ("light", "dark", "system")
 SETTINGS_FILE = Path(GLib.get_user_config_dir()) / "lunaria-calendar-widget" / "settings.ini"
@@ -116,6 +140,10 @@ window.lunaria-desktop-widget:backdrop {
   box-shadow:
     inset 0 1px 0 rgba(255, 255, 255, 0.42),
     0 3px 9px rgba(64, 140, 255, 0.46);
+}
+
+.avatar {
+  border-radius: 999px;
 }
 
 .tab-badge {
@@ -975,77 +1003,157 @@ def _parse_hex_rgba(color_str: str) -> tuple[float, float, float, float]:
     return (0.486, 0.769, 1.0, 1.0)
 
 
+@contextmanager
+def _time_limit(seconds: float):
+    """Yield a Gio.Cancellable that cancels itself after `seconds`."""
+    cancellable = Gio.Cancellable()
+    timer = threading.Timer(seconds, cancellable.cancel)
+    timer.daemon = True
+    timer.start()
+    try:
+        yield cancellable
+        if cancellable.is_cancelled():
+            raise TimeoutError("the calendar service is not responding")
+    except GLib.Error as err:
+        if cancellable.is_cancelled():
+            raise TimeoutError("the calendar service is not responding") from err
+        raise
+    finally:
+        timer.cancel()
+
+
+def _call_abandonable(cancellable: Gio.Cancellable, call):
+    """Run a call that ignores its cancellable, leaving it behind if cancelled."""
+    outcome = {}
+    finished = threading.Event()
+
+    def run():
+        try:
+            outcome["value"] = call()
+        except Exception as exc:
+            outcome["error"] = exc
+        finished.set()
+
+    handler = cancellable.connect(lambda *_a: finished.set())
+    threading.Thread(target=run, daemon=True).start()
+    finished.wait()
+    if handler:
+        cancellable.disconnect(handler)
+    if "error" in outcome:
+        raise outcome["error"]
+    if "value" not in outcome:
+        raise TimeoutError("the calendar service is not responding")
+    return outcome["value"]
+
+
 class EdsBackend:
     """Thread-safe Evolution Data Server backend for Google Calendar & Google Tasks."""
 
     def __init__(self):
         self._lock = threading.Lock()
         self._registry = None
-        self._cal_clients: dict[str, tuple[ECal.Client, str, str]] = {}
-        self._task_clients: dict[str, tuple[ECal.Client, str, str]] = {}
+        self._cal_clients: dict[str, ECal.Client] = {}
+        self._task_clients: dict[str, ECal.Client] = {}
         self._primary_task_uid: str | None = None
+        self.on_sources_changed = None  # called on the main loop
 
-    def _ensure_registry(self):
+    def _ensure_registry(self, cancellable):
         if self._registry is None:
-            self._registry = EDataServer.SourceRegistry.new_sync(None)
+            self._registry = EDataServer.SourceRegistry.new_sync(cancellable)
+            for signal in ("source-added", "source-removed", "source-enabled", "source-disabled"):
+                self._registry.connect(signal, self._notify_sources_changed)
 
-    def _connect_calendars(self) -> list[tuple[str, ECal.Client, str, str]]:
-        self._ensure_registry()
+    def _notify_sources_changed(self, _registry, _source):
+        def notify():
+            if self.on_sources_changed is not None:
+                self.on_sources_changed()
+            return False
+
+        GLib.idle_add(notify)
+
+    def _connect(self, sources, source_type, cache, cancellable) -> dict[str, ECal.Client]:
+        """Open the sources that are not open yet, all at the same time."""
+        def open_source(src):
+            try:
+                return ECal.Client.connect_sync(src, source_type, DONT_WAIT_FOR_ONLINE, cancellable)
+            except GLib.Error:
+                return None
+
+        missing = [src for src in sources if src.get_uid() not in cache]
+        if missing:
+            with ThreadPoolExecutor(max_workers=8) as pool:
+                for src, client in zip(missing, pool.map(open_source, missing)):
+                    if client is not None:
+                        cache[src.get_uid()] = client
+        if sources and not any(src.get_uid() in cache for src in sources):
+            raise RuntimeError("could not open any calendar")
+        return cache
+
+    def _connect_calendars(self, cancellable) -> list[tuple[str, ECal.Client, str, str]]:
+        self._ensure_registry(cancellable)
+        kind = EDataServer.SOURCE_EXTENSION_CALENDAR
+        sources = [src for src in self._registry.list_sources(kind) if src.get_enabled()]
+        clients = self._connect(sources, ECal.ClientSourceType.EVENTS, self._cal_clients, cancellable)
         results = []
-        for src in self._registry.list_sources(EDataServer.SOURCE_EXTENSION_CALENDAR):
-            if not src.get_enabled():
-                continue
-            uid = src.get_uid()
-            ext = src.get_extension(EDataServer.SOURCE_EXTENSION_CALENDAR)
-            name = src.get_display_name() or "Calendar"
-            color = (ext.get_color() or "#7cc4ff") if ext else "#7cc4ff"
-            client = self._cal_clients.get(uid, (None,))[0]
-            if client is None:
-                try:
-                    client = ECal.Client.connect_sync(src, ECal.ClientSourceType.EVENTS, 5, None)
-                    self._cal_clients[uid] = (client, name, color)
-                except Exception:
-                    continue
-            else:
-                self._cal_clients[uid] = (client, name, color)
-            results.append((uid, client, name, color))
+        for src in sources:
+            client = clients.get(src.get_uid())
+            if client is not None:
+                color = src.get_extension(kind).get_color() or "#7cc4ff"
+                results.append((src.get_uid(), client, src.get_display_name() or "Calendar", color))
         return results
 
-    def _connect_task_lists(self) -> list[tuple[str, ECal.Client, str, str]]:
-        self._ensure_registry()
+    def _connect_task_lists(self, cancellable) -> list[tuple[str, ECal.Client, str, str]]:
+        self._ensure_registry(cancellable)
+        kind = EDataServer.SOURCE_EXTENSION_TASK_LIST
+        sources = [src for src in self._registry.list_sources(kind) if src.get_enabled()]
+        clients = self._connect(sources, ECal.ClientSourceType.TASKS, self._task_clients, cancellable)
         results = []
-        gtasks_uid = None
-        fallback_uid = None
-        for src in self._registry.list_sources(EDataServer.SOURCE_EXTENSION_TASK_LIST):
-            if not src.get_enabled():
-                continue
-            uid = src.get_uid()
-            ext = src.get_extension(EDataServer.SOURCE_EXTENSION_TASK_LIST)
-            name = src.get_display_name() or "Tasks"
-            backend = (ext.get_backend_name() or "") if ext else ""
-            client = self._task_clients.get(uid, (None,))[0]
-            if client is None:
-                try:
-                    client = ECal.Client.connect_sync(src, ECal.ClientSourceType.TASKS, 5, None)
-                    self._task_clients[uid] = (client, name, backend)
-                except Exception:
-                    continue
-            else:
-                self._task_clients[uid] = (client, name, backend)
-            results.append((uid, client, name, backend))
-            if backend == "gtasks" and gtasks_uid is None:
-                gtasks_uid = uid
-            if fallback_uid is None:
-                fallback_uid = uid
-        self._primary_task_uid = gtasks_uid or fallback_uid
+        for src in sources:
+            client = clients.get(src.get_uid())
+            if client is not None:
+                backend = src.get_extension(kind).get_backend_name() or ""
+                results.append((src.get_uid(), client, src.get_display_name() or "Tasks", backend))
+        google = [uid for uid, _client, _name, backend in results if backend == "gtasks"]
+        self._primary_task_uid = next(iter(google + [r[0] for r in results]), None)
         return results
+
+    @contextmanager
+    def _locked(self):
+        if not self._lock.acquire(timeout=LOCAL_LIMIT_SECONDS):
+            raise TimeoutError("the calendar service is not responding")
+        try:
+            yield
+        finally:
+            self._lock.release()
+
+    def _query_all(self, connect, cache, query, cancellable) -> tuple[list, list]:
+        """Run `query` on every source, reopening any whose service restarted."""
+        with self._locked():
+            entries = connect(cancellable)
+        results, failed = {}, []
+        for entry in entries:
+            try:
+                results[entry[0]] = query(entry[1])
+            except GLib.Error:
+                failed.append(entry[0])
+        if failed and not cancellable.is_cancelled():
+            with self._locked():
+                for uid in failed:
+                    cache.pop(uid, None)
+                entries = connect(cancellable)
+            for entry in entries:
+                if entry[0] in failed:
+                    try:
+                        results[entry[0]] = query(entry[1])
+                    except GLib.Error:
+                        pass
+        if entries and not results and not cancellable.is_cancelled():
+            raise RuntimeError("no calendar could be read")
+        return entries, [(entry, results[entry[0]]) for entry in entries if entry[0] in results]
 
     def fetch_month_and_upcoming(
         self, year: int, month: int
     ) -> tuple[dict[date, list[CalendarEvent]], list[CalendarEvent], int]:
-        with self._lock:
-            calendars = self._connect_calendars()
-
         grid_start, grid_end = _month_grid_bounds(year, month)
         today = date.today()
         range_start = min(grid_start, today) - timedelta(days=1)
@@ -1058,7 +1166,7 @@ class EdsBackend:
         upcoming: list[CalendarEvent] = []
         upcoming_end = today + timedelta(days=14)
 
-        for _uid, client, source_name, color in calendars:
+        def query(client):
             raw_instances: list[tuple[str, bool, date, date, datetime | None, datetime | None]] = []
 
             def on_instance(icomp, istart, iend, _data=None):
@@ -1080,11 +1188,16 @@ class EdsBackend:
                     raw_instances.append((summary, False, s_date, e_date, s_dt, e_dt))
                 return True
 
-            try:
-                client.generate_instances_sync(start_ts, end_ts, None, on_instance)
-            except Exception:
-                continue
+            # libecal does not pass the cancellable on to the calendar service.
+            _call_abandonable(cancellable, lambda: client.generate_instances_sync(
+                start_ts, end_ts, cancellable, on_instance))
+            return raw_instances
 
+        with _time_limit(LOCAL_LIMIT_SECONDS) as cancellable:
+            calendars, found = self._query_all(
+                self._connect_calendars, self._cal_clients, query, cancellable)
+
+        for (_uid, _client, source_name, color), raw_instances in found:
             for summary, all_day, s_date, e_date, s_dt, e_dt in raw_instances:
                 span_days = min(31, max(1, (e_date - s_date).days))
                 for offset in range(span_days):
@@ -1109,19 +1222,18 @@ class EdsBackend:
         return events_by_day, upcoming, len(calendars)
 
     def fetch_reminders(self) -> tuple[list[ReminderItem], str]:
-        with self._lock:
-            task_lists = self._connect_task_lists()
+        def query(client):
+            return client.get_object_list_as_comps_sync("#t", cancellable)[1]
+
+        with _time_limit(LOCAL_LIMIT_SECONDS) as cancellable:
+            _lists, found = self._query_all(
+                self._connect_task_lists, self._task_clients, query, cancellable)
 
         items: list[ReminderItem] = []
         primary_label = "No task list"
-        for uid, client, name, backend in task_lists:
+        for (uid, _client, name, backend), comps in found:
             if uid == self._primary_task_uid:
                 primary_label = f"{name} ({'Google Tasks' if backend == 'gtasks' else 'Local'})"
-            try:
-                _ok, comps = client.get_object_list_as_comps_sync("#t", None)
-            except Exception:
-                continue
-
             for comp in comps:
                 ic = comp.get_icalcomponent()
                 if ic is None:
@@ -1153,32 +1265,38 @@ class EdsBackend:
         return items, primary_label
 
     def refresh_remote(self):
-        with self._lock:
-            calendars = self._connect_calendars()
-            task_lists = self._connect_task_lists()
+        """Ask Google for changes, for all calendars at the same time."""
+        def refresh(client):
+            try:
+                client.refresh_sync(cancellable)
+            except GLib.Error:
+                pass  # e.g. offline, or a calendar that cannot refresh
 
-        for _uid, client, _name, _color in calendars:
-            try:
-                client.refresh_sync(None)
-            except Exception:
-                pass
-        for _uid, client, _name, _backend in task_lists:
-            try:
-                client.refresh_sync(None)
-            except Exception:
-                pass
+        with _time_limit(REMOTE_LIMIT_SECONDS) as cancellable:
+            entries = []
+            for connect in (self._connect_calendars, self._connect_task_lists):
+                try:
+                    with self._locked():
+                        entries += connect(cancellable)
+                except RuntimeError:
+                    pass  # none of this kind could be opened; still refresh the other
+            if entries:
+                with ThreadPoolExecutor(max_workers=8) as pool:
+                    list(pool.map(refresh, [entry[1] for entry in entries]))
+
+    def _task_client(self, source_uid: str | None, cancellable) -> ECal.Client:
+        """Client for a task list, or for the primary one if no list is given."""
+        with self._locked():
+            wanted = source_uid or self._primary_task_uid
+            if wanted not in self._task_clients:
+                self._connect_task_lists(cancellable)
+                wanted = source_uid or self._primary_task_uid
+            client = self._task_clients.get(wanted)
+        if client is None:
+            raise RuntimeError("No task list available. Add a Google account first.")
+        return client
 
     def add_reminder(self, summary: str, due_date: date | None) -> str:
-        with self._lock:
-            if not self._task_clients:
-                self._connect_task_lists()
-            target_uid = self._primary_task_uid
-            entry = self._task_clients.get(target_uid) if target_uid else None
-
-        if entry is None:
-            raise RuntimeError("No task list configured in GNOME Online Accounts.")
-
-        client, _name, _backend = entry
         comp = ICalGLib.Component.new(ICalGLib.ComponentKind.VTODO_COMPONENT)
         comp.set_summary(summary.strip())
         comp.set_status(ICalGLib.PropertyStatus.NEEDSACTION)
@@ -1188,51 +1306,195 @@ class EdsBackend:
             t_due.set_is_date(True)
             comp.set_due(t_due)
 
-        ok, out_uid = client.create_object_sync(comp, ECal.OperationFlags.NONE, None)
+        with _time_limit(REMOTE_LIMIT_SECONDS) as cancellable:
+            client = self._task_client(None, cancellable)
+            ok, out_uid = client.create_object_sync(comp, ECal.OperationFlags.NONE, cancellable)
         if not ok:
             raise RuntimeError("Failed to create reminder in Evolution Data Server.")
         return out_uid
 
     def toggle_reminder(self, source_uid: str, uid: str, completed: bool):
-        with self._lock:
-            if source_uid not in self._task_clients:
-                self._connect_task_lists()
-            entry = self._task_clients.get(source_uid)
+        with _time_limit(REMOTE_LIMIT_SECONDS) as cancellable:
+            client = self._task_client(source_uid, cancellable)
+            ok, ic = client.get_object_sync(uid, None, cancellable)
+            if not ok or ic is None:
+                raise RuntimeError("Reminder no longer exists.")
 
-        if entry is None:
-            raise RuntimeError("Task list unavailable.")
+            while True:
+                prop = ic.get_first_property(ICalGLib.PropertyKind.COMPLETED_PROPERTY)
+                if not prop:
+                    break
+                ic.remove_property(prop)
 
-        client, _name, _backend = entry
-        ok, ic = client.get_object_sync(uid, None, None)
-        if not ok or ic is None:
-            raise RuntimeError("Reminder no longer exists.")
+            if completed:
+                ic.set_status(ICalGLib.PropertyStatus.COMPLETED)
+                t_done = ICalGLib.Time.new_current_with_zone(ICalGLib.Timezone.get_utc_timezone())
+                ic.add_property(ICalGLib.Property.new_completed(t_done))
+            else:
+                ic.set_status(ICalGLib.PropertyStatus.NEEDSACTION)
 
-        while True:
-            prop = ic.get_first_property(ICalGLib.PropertyKind.COMPLETED_PROPERTY)
-            if not prop:
-                break
-            ic.remove_property(prop)
-
-        if completed:
-            ic.set_status(ICalGLib.PropertyStatus.COMPLETED)
-            t_done = ICalGLib.Time.new_current_with_zone(ICalGLib.Timezone.get_utc_timezone())
-            ic.add_property(ICalGLib.Property.new_completed(t_done))
-        else:
-            ic.set_status(ICalGLib.PropertyStatus.NEEDSACTION)
-
-        client.modify_object_sync(ic, ECal.ObjModType.THIS, ECal.OperationFlags.NONE, None)
+            client.modify_object_sync(ic, ECal.ObjModType.THIS, ECal.OperationFlags.NONE, cancellable)
 
     def delete_reminder(self, source_uid: str, uid: str):
-        with self._lock:
-            if source_uid not in self._task_clients:
-                self._connect_task_lists()
-            entry = self._task_clients.get(source_uid)
+        with _time_limit(REMOTE_LIMIT_SECONDS) as cancellable:
+            client = self._task_client(source_uid, cancellable)
+            client.remove_object_sync(uid, None, ECal.ObjModType.ALL, ECal.OperationFlags.NONE, cancellable)
 
-        if entry is None:
-            raise RuntimeError("Task list unavailable.")
 
-        client, _name, _backend = entry
-        client.remove_object_sync(uid, None, ECal.ObjModType.ALL, ECal.OperationFlags.NONE, None)
+@dataclass
+class GoogleAccount:
+    id: str
+    email: str
+    status: str
+
+
+def _fetch_profile_picture(token: str) -> Gdk.Texture | None:
+    request = urllib.request.Request(USERINFO_URL, headers={"Authorization": f"Bearer {token}"})
+    with urllib.request.urlopen(request, timeout=15) as reply:
+        url = json.load(reply).get("picture") or ""
+    if not url.startswith("https://"):
+        return None
+    # The picture itself is public: the token is not sent here.
+    with urllib.request.urlopen(url, timeout=15) as reply:
+        data = reply.read(MAX_PICTURE_BYTES + 1)
+    if len(data) > MAX_PICTURE_BYTES:
+        return None
+    return Gdk.Texture.new_from_bytes(GLib.Bytes.new(data))
+
+
+def _make_avatar(texture: Gdk.Texture | None, size: int) -> Gtk.Image:
+    if texture is None:
+        return Gtk.Image.new_from_icon_name("avatar-default-symbolic")
+    image = Gtk.Image.new_from_paintable(texture)
+    image.set_pixel_size(size)
+    image.set_halign(Gtk.Align.CENTER)
+    image.set_valign(Gtk.Align.CENTER)
+    image.set_overflow(Gtk.Overflow.HIDDEN)
+    image.add_css_class("avatar")
+    return image
+
+
+class GoogleAccounts:
+    """Google accounts of the current desktop user, from GNOME Online Accounts.
+
+    Sign-in is handled by Online Accounts; the widget never sees passwords. It
+    borrows a short-lived access token only to ask Google for the profile picture.
+    """
+
+    def __init__(self, on_changed, on_picture):
+        self._on_changed = on_changed
+        self._on_picture = on_picture
+        self._loading: set[str] = set()
+        self.pictures: dict[str, Gdk.Texture] = {}  # by account id, memory only
+        self._client = None
+        self.accounts: list[GoogleAccount] = []
+        if Goa is not None:
+            Goa.Client.new(None, self._on_client_ready)
+
+    def _on_client_ready(self, _source, result):
+        try:
+            self._client = Goa.Client.new_finish(result)
+        except GLib.Error as err:
+            print(f"Online Accounts unavailable: {err.message}", flush=True)
+            return
+        for signal in ("account-added", "account-removed", "account-changed"):
+            self._client.connect(signal, lambda *_a: self._update())
+        self._update()
+
+    def _update(self):
+        accounts = []
+        for obj in self._client.get_accounts():
+            account = obj.get_account()
+            if account is None or account.props.provider_type != "google":
+                continue
+            if account.props.attention_needed:
+                status = "Sign in again"
+            elif account.props.calendar_disabled:
+                status = "Calendar is off"
+            else:
+                status = "Connected"
+            email = account.props.presentation_identity or "Google account"
+            accounts.append(GoogleAccount(account.props.id, email, status))
+        self.accounts = sorted(accounts, key=lambda a: a.email.lower())
+        ids = {a.id for a in accounts}
+        self.pictures = {k: v for k, v in self.pictures.items() if k in ids}
+        self._on_changed()
+        self.load_pictures()
+
+    def load_pictures(self):
+        """Fetch pictures that are still missing, e.g. after being offline."""
+        if self._client is None:
+            return
+        for obj in self._client.get_accounts():
+            account, oauth = obj.get_account(), obj.get_oauth2_based()
+            if account is None or oauth is None or account.props.provider_type != "google":
+                continue
+            account_id = account.props.id
+            if account.props.attention_needed or account_id in self.pictures or account_id in self._loading:
+                continue
+            self._loading.add(account_id)
+            threading.Thread(target=self._load_picture, args=(account_id, oauth), daemon=True).start()
+
+    def _load_picture(self, account_id: str, oauth):
+        texture = None
+        try:
+            with _time_limit(REMOTE_LIMIT_SECONDS) as cancellable:
+                token = oauth.call_get_access_token_sync(cancellable)[-2]
+            texture = _fetch_profile_picture(token)
+        except Exception as exc:  # the person icon stays; retried on the next sync
+            print(f"Profile picture unavailable: {type(exc).__name__}", flush=True)
+
+        def apply():
+            self._loading.discard(account_id)
+            if texture is not None and any(a.id == account_id for a in self.accounts):
+                self.pictures[account_id] = texture
+                self._on_picture()
+            return False
+
+        GLib.idle_add(apply)
+
+    def add(self, on_error):
+        self._open_settings(["add", "google"], on_error)
+
+    def manage(self, account_id: str, on_error):
+        self._open_settings([account_id], on_error)
+
+    def _open_settings(self, args: list[str], on_error):
+        """Open the Online Accounts panel of GNOME Settings."""
+        platform_data = {}
+        display = Gdk.Display.get_default()
+        if display is not None:
+            token = display.get_app_launch_context().get_startup_notify_id(None, [])
+            if token:
+                platform_data = {
+                    "activation-token": GLib.Variant("s", token),
+                    "desktop-startup-id": GLib.Variant("s", token),
+                }
+        target = GLib.Variant("(sav)", ("online-accounts", [GLib.Variant("s", a) for a in args]))
+
+        def on_reply(bus, result):
+            try:
+                bus.call_finish(result)
+            except GLib.Error as err:
+                on_error(err.message)
+
+        try:
+            bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+        except GLib.Error as err:
+            on_error(err.message)
+            return
+        bus.call(
+            "org.gnome.Settings",
+            "/org/gnome/Settings",
+            "org.freedesktop.Application",
+            "ActivateAction",
+            GLib.Variant("(sava{sv})", ("launch-panel", [target], platform_data)),
+            None,
+            Gio.DBusCallFlags.NONE,
+            -1,
+            None,
+            on_reply,
+        )
 
 
 def _load_theme() -> str:
@@ -1505,7 +1767,7 @@ class SpatialStage(Gtk.Box):
 
 class LunariaCalendarWindow(Gtk.ApplicationWindow):
     def __init__(self, app: Gtk.Application):
-        super().__init__(application=app, title="Lunaria Calendar")
+        super().__init__(application=app, title=APP_NAME)
         self.set_decorated(False)
         self.set_resizable(False)
         self.set_default_size(WIDGET_WIDTH, -1)
@@ -1525,11 +1787,23 @@ class LunariaCalendarWindow(Gtk.ApplicationWindow):
         self.completed_expanded = False
         self.due_mode = 0  # 0: Today, 1: Tomorrow, 2: Selected day, 3: No date
         self._busy_refresh = False
+        self._sync_id = 0
+        self._sync_started = 0.0
+        self._queued_sync: bool | None = None  # refresh_remote of the sync to run next
+        self._reminder_rev = 0  # bumped by every edit, so older reads are ignored
+        self._reminder_ops = 0
+        self._month_cache: dict[tuple[int, int], dict[date, list[CalendarEvent]]] = {}
+        self._day_btns: dict[date, Gtk.Button] = {}
         self._today = today
         self.theme = _load_theme()
         self.is_light = False
 
+        self._sources_timer = 0
+        self._accounts_loaded = False
+
         self._build_ui()
+        self.backend.on_sources_changed = self._on_sources_changed
+        self.google = GoogleAccounts(self._on_accounts_changed, self._render_accounts)
         self._watch_motion_settings()
         self._watch_system_theme()
         self._reload_all_async(refresh_remote=True)
@@ -1606,6 +1880,38 @@ class LunariaCalendarWindow(Gtk.ApplicationWindow):
         self.theme_btn.add_css_class("tab-btn")
         self.theme_btn.connect("clicked", self._on_toggle_theme_switch)
         self.ornament.append(self.theme_btn)
+
+        self.account_btn = Gtk.Button.new_from_icon_name("avatar-default-symbolic")
+        self.account_btn.add_css_class("tab-btn")
+        self.account_btn.set_tooltip_text("Google accounts")
+        self.account_btn.update_property([Gtk.AccessibleProperty.LABEL], ["Google accounts"])
+        self.account_btn.connect("clicked", self._on_toggle_account_panel)
+        self.ornament.append(self.account_btn)
+
+        # Google accounts: opened from the ornament, or shown when there are none
+        self.account_panel = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        self.account_panel.set_margin_start(3)
+        self.account_panel.set_margin_end(3)
+        self.account_panel.set_visible(False)
+        self.body_box.append(self.account_panel)
+
+        account_title = Gtk.Label(label="Google accounts", xalign=0)
+        account_title.add_css_class("section-heading")
+        self.account_panel.append(account_title)
+
+        self.account_list = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        self.account_panel.append(self.account_list)
+
+        self.add_account_btn = Gtk.Button(label="Add Google account")
+        self.add_account_btn.add_css_class("due-chip-btn")
+        self.add_account_btn.set_tooltip_text("Sign in with Google in your browser")
+        self.add_account_btn.connect("clicked", self._on_add_account)
+        self.account_panel.append(self.add_account_btn)
+
+        self.account_status_label = Gtk.Label(xalign=0, wrap=True, max_width_chars=40)
+        self.account_status_label.add_css_class("status-banner")
+        self.account_status_label.set_visible(False)
+        self.account_panel.append(self.account_status_label)
 
         # Theme switch: opened from the ornament
         self.theme_switch = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=3)
@@ -1771,6 +2077,79 @@ class LunariaCalendarWindow(Gtk.ApplicationWindow):
     def _on_toggle_theme_switch(self, _btn):
         self.theme_switch.set_visible(not self.theme_switch.get_visible())
 
+    def _on_toggle_account_panel(self, _btn):
+        self.account_panel.set_visible(not self.account_panel.get_visible())
+
+    def _on_accounts_changed(self):
+        accounts = self.google.accounts
+        had_accounts = self.account_list.get_first_child() is not None
+        self._render_accounts()
+        self.add_account_btn.set_label("Add another Google account" if accounts else "Add Google account")
+        self.account_status_label.set_visible(False)
+        if not accounts:
+            self.account_panel.set_visible(True)
+        elif self._accounts_loaded and not had_accounts:
+            self.account_panel.set_visible(False)  # first account just connected
+        if self._accounts_loaded:
+            self._on_sources_changed()
+        self._accounts_loaded = True
+
+    def _render_accounts(self):
+        self._clear_box(self.account_list)
+        for account in self.google.accounts:
+            row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            row.append(_make_avatar(self.google.pictures.get(account.id), 32))
+            text = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+            text.set_hexpand(True)
+            row.append(text)
+            for value, css in ((account.email, "header-subtitle"), (account.status, "section-meta")):
+                label = Gtk.Label(label=value, xalign=0)
+                label.set_ellipsize(Pango.EllipsizeMode.END)
+                label.add_css_class(css)
+                text.append(label)
+            manage = Gtk.Button(label="Manage")
+            manage.add_css_class("due-chip-btn")
+            manage.set_valign(Gtk.Align.CENTER)
+            manage.set_tooltip_text(f"Manage or remove {account.email} in GNOME Settings")
+            manage.connect("clicked", self._on_manage_account, account.id)
+            row.append(manage)
+            self.account_list.append(row)
+
+        pictures = [self.google.pictures.get(a.id) for a in self.google.accounts]
+        self.account_btn.set_child(_make_avatar(next(filter(None, pictures), None), 26))
+
+    def _on_add_account(self, _btn):
+        self._show_account_status("Finish signing in with Google in your browser.")
+        self.google.add(self._on_account_error)
+
+    def _on_manage_account(self, _btn, account_id: str):
+        self.google.manage(account_id, self._on_account_error)
+
+    def _on_account_error(self, message: str):
+        self._show_account_status(f"Could not open GNOME Settings: {message}", error=True)
+
+    def _show_account_status(self, message: str, error: bool = False):
+        self.account_status_label.set_text(message)
+        if error:
+            self.account_status_label.add_css_class("error")
+        else:
+            self.account_status_label.remove_css_class("error")
+        self.account_status_label.set_visible(True)
+
+    def _on_sources_changed(self):
+        """Resync once calendars have stopped appearing or disappearing."""
+        if self._sources_timer:
+            GLib.source_remove(self._sources_timer)
+
+        def reload():
+            if self._busy_refresh:
+                return GLib.SOURCE_CONTINUE  # try again after the running sync
+            self._sources_timer = 0
+            self._reload_all_async(refresh_remote=True)
+            return GLib.SOURCE_REMOVE
+
+        self._sources_timer = GLib.timeout_add(SOURCES_SETTLE_MS, reload)
+
     def _set_theme(self, theme: str):
         self.theme = theme
         _save_theme(theme)
@@ -1857,67 +2236,119 @@ class LunariaCalendarWindow(Gtk.ApplicationWindow):
         self._reload_month_async()
 
     def _on_auto_refresh(self) -> bool:
+        self.google.load_pictures()
         self._reload_all_async(refresh_remote=True)
         return GLib.SOURCE_CONTINUE
 
     def _reload_all_async(self, refresh_remote: bool = False):
+        """Show what is stored on this computer, then ask Google for changes."""
         if self._busy_refresh:
-            return
+            if time.monotonic() - self._sync_started < ABANDON_SYNC_SECONDS:
+                self._queued_sync = bool(self._queued_sync) or refresh_remote
+                return
+            # That sync is lost: ignore it and start over with new connections.
+            self.backend.on_sources_changed = None
+            self.backend = EdsBackend()
+            self.backend.on_sources_changed = self._on_sources_changed
         self._busy_refresh = True
+        self._sync_started = time.monotonic()
+        self._sync_id += 1
+        sync_id, backend = self._sync_id, self.backend
         self.header_sub_label.set_text("Google Calendar · Syncing…")
-        target_year, target_month = self.view_year, self.view_month
+
+        def read(final: bool):
+            month, rev = (self.view_year, self.view_month), self._reminder_rev
+            events = backend.fetch_month_and_upcoming(*month)
+            try:
+                reminders = backend.fetch_reminders()
+            except Exception as exc:  # still show the calendar
+                reminders = None, str(exc)
+            GLib.idle_add(self._apply_sync, sync_id, final, month, rev, (*events, *reminders))
 
         def worker():
-            err_msg = None
             try:
                 if refresh_remote:
-                    self.backend.refresh_remote()
-                events_by_day, upcoming, cal_count = self.backend.fetch_month_and_upcoming(target_year, target_month)
-                reminders, task_label = self.backend.fetch_reminders()
+                    try:
+                        read(final=False)
+                    except Exception:
+                        pass  # the read below reports it if it still fails
+                    try:
+                        backend.refresh_remote()
+                    except TimeoutError:
+                        read(final=False)  # some calendars may have been updated
+                        raise
+                read(final=True)
             except Exception as exc:
-                err_msg = str(exc)
-                events_by_day, upcoming, cal_count = {}, [], 0
-                reminders, task_label = [], "Sync error"
-
-            def apply_ui():
-                self._busy_refresh = False
-                if err_msg:
-                    self.header_sub_label.set_text("Offline · Cached view")
-                    self._show_reminder_status(f"Sync failed: {err_msg}", error=True)
-                    return False
-                # The user may have changed month during the sync; that month has
-                # its own reload, so don't replace it with stale events.
-                if (self.view_year, self.view_month) == (target_year, target_month):
-                    self.events_by_day = events_by_day
-                self.upcoming_events = upcoming
-                self.reminders = reminders
-                self.calendar_count = cal_count
-                self.task_list_label = task_label
-                sync_time = datetime.now().strftime("%-I:%M %p")
-                self.header_sub_label.set_text(f"Google · {cal_count} calendars · {sync_time}")
-                self._render_calendar()
-                self._render_reminders()
-                return False
-
-            GLib.idle_add(apply_ui)
+                GLib.idle_add(self._on_sync_failed, sync_id, str(exc))
 
         threading.Thread(target=worker, daemon=True).start()
 
+    def _apply_sync(self, sync_id: int, final: bool, month, rev: int, data) -> bool:
+        if sync_id != self._sync_id:
+            return False
+        events_by_day, upcoming, cal_count, reminders, task_label = data
+        self.calendar_count = cal_count
+        if upcoming != self.upcoming_events:
+            self.upcoming_events = upcoming
+            self._render_agenda()
+        self._apply_month(month, events_by_day)
+        if reminders is None:
+            if final:
+                self._show_reminder_status(f"Reminders unavailable: {task_label}", error=True)
+        elif rev == self._reminder_rev and not self._reminder_ops:
+            self._apply_reminders(reminders, task_label)
+        if final:
+            sync_time = datetime.now().strftime("%-I:%M %p")
+            self.header_sub_label.set_text(f"Google · {cal_count} calendars · {sync_time}")
+            self._finish_sync()
+        return False
+
+    def _on_sync_failed(self, sync_id: int, message: str) -> bool:
+        if sync_id == self._sync_id:
+            print(f"Sync failed: {message}", flush=True)
+            self.header_sub_label.set_text("Offline · Cached view")
+            self._show_reminder_status(f"Sync failed: {message}", error=True)
+            self._finish_sync()
+        return False
+
+    def _finish_sync(self):
+        self._busy_refresh = False
+        if self._queued_sync is not None:
+            refresh_remote, self._queued_sync = self._queued_sync, None
+            self._reload_all_async(refresh_remote)
+
+    def _apply_month(self, month: tuple[int, int], events_by_day):
+        # Redrawing replaces the day buttons, which would swallow a click in
+        # progress, so only do it when something changed.
+        self._month_cache[month] = events_by_day
+        if month == (self.view_year, self.view_month) and events_by_day != self.events_by_day:
+            self.events_by_day = events_by_day
+            self._render_calendar()
+
+    def _apply_reminders(self, reminders: list[ReminderItem], label: str):
+        if reminders != self.reminders or label != self.task_list_label:
+            self.reminders = reminders
+            self.task_list_label = label
+            self._render_reminders()
+
+    def _show_month(self):
+        """Draw the viewed month at once from memory, then update it."""
+        self.events_by_day = self._month_cache.get((self.view_year, self.view_month), self.events_by_day)
+        self._render_calendar()
+        self._reload_month_async()
+
     def _reload_month_async(self):
-        target_year, target_month = self.view_year, self.view_month
+        month, backend = (self.view_year, self.view_month), self.backend
 
         def worker():
             try:
-                events_by_day, upcoming, cal_count = self.backend.fetch_month_and_upcoming(target_year, target_month)
-            except Exception:
+                events_by_day = backend.fetch_month_and_upcoming(*month)[0]
+            except Exception as exc:
+                print(f"Could not load month: {exc}", flush=True)
                 return
 
             def apply_ui():
-                if self.view_year == target_year and self.view_month == target_month:
-                    self.events_by_day = events_by_day
-                    self.upcoming_events = upcoming
-                    self.calendar_count = cal_count
-                    self._render_calendar()
+                self._apply_month(month, events_by_day)
                 return False
 
             GLib.idle_add(apply_ui)
@@ -1934,19 +2365,19 @@ class LunariaCalendarWindow(Gtk.ApplicationWindow):
             month = 1
             year += 1
         self.view_year, self.view_month = year, month
-        self._render_calendar()
-        self._reload_month_async()
+        self._show_month()
 
     def _jump_today(self):
         today = date.today()
         month_changed = (self.view_year != today.year or self.view_month != today.month)
         self.view_year = today.year
         self.view_month = today.month
-        self.selected_date = today
-        self._render_calendar()
-        self._update_due_chip_label()
         if month_changed:
-            self._reload_month_async()
+            self.selected_date = today
+            self._show_month()
+            self._update_due_chip_label()
+        else:
+            self._select_date(today)
 
     def _clear_box(self, box: Gtk.Box):
         child = box.get_first_child()
@@ -1968,6 +2399,7 @@ class LunariaCalendarWindow(Gtk.ApplicationWindow):
                 self.month_grid.remove(child)
             child = nxt
 
+        self._day_btns = {}
         cal = calendar.Calendar(firstweekday=6)
         weeks = cal.monthdatescalendar(self.view_year, self.view_month)
         today = date.today()
@@ -1975,6 +2407,7 @@ class LunariaCalendarWindow(Gtk.ApplicationWindow):
         for row_idx, week in enumerate(weeks, start=1):
             for col_idx, day in enumerate(week):
                 btn = Gtk.Button()
+                self._day_btns[day] = btn
                 btn.add_css_class("day-btn")
                 if day.month != self.view_month:
                     btn.add_css_class("day-outside")
@@ -2019,14 +2452,17 @@ class LunariaCalendarWindow(Gtk.ApplicationWindow):
         self._render_agenda()
 
     def _select_date(self, day: date):
-        month_changed = (day.year != self.view_year or day.month != self.view_month)
-        self.selected_date = day
-        if month_changed:
+        previous, self.selected_date = self.selected_date, day
+        if (day.year, day.month) != (self.view_year, self.view_month):
             self.view_year, self.view_month = day.year, day.month
-        self._render_calendar()
+            self._show_month()
+        else:
+            if previous in self._day_btns:
+                self._day_btns[previous].remove_css_class("day-selected")
+            if day in self._day_btns:
+                self._day_btns[day].add_css_class("day-selected")
+            self._render_agenda()
         self._update_due_chip_label()
-        if month_changed:
-            self._reload_month_async()
 
     def _render_agenda(self):
         self._clear_box(self.agenda_list)
@@ -2201,94 +2637,81 @@ class LunariaCalendarWindow(Gtk.ApplicationWindow):
         row.append(del_btn)
         return row
 
+    def _edit_reminders(self, edit, on_success, on_error):
+        """Run one edit in the background and show the resulting list."""
+        self._reminder_rev += 1
+        self._reminder_ops += 1
+        backend = self.backend
+
+        def worker():
+            err = result = None
+            try:
+                edit(backend)
+            except Exception as exc:
+                err = exc
+            else:
+                try:
+                    result = backend.fetch_reminders()
+                except Exception:
+                    pass  # the edit itself worked; the next sync updates the list
+
+            def done():
+                self._reminder_ops -= 1
+                self._reminder_rev += 1
+                if err is not None:
+                    on_error(err)
+                    self._reload_all_async(refresh_remote=False)
+                    return False
+                on_success()
+                # With more edits under way, only the last one has the full list.
+                if result is not None and not self._reminder_ops:
+                    self._apply_reminders(*result)
+                return False
+
+            GLib.idle_add(done)
+
+        threading.Thread(target=worker, daemon=True).start()
+
     def _on_add_reminder(self, _widget):
         text = self.reminder_entry.get_text().strip()
-        if not text:
+        if not text or not self.reminder_entry.get_sensitive():
             return
         due = self._resolve_due_date()
         self.reminder_entry.set_sensitive(False)
         self._show_reminder_status("Saving to Google Tasks…")
 
-        def worker():
-            err = None
-            try:
-                self.backend.add_reminder(text, due)
-                reminders, label = self.backend.fetch_reminders()
-            except Exception as exc:
-                err = str(exc)
-                reminders, label = None, None
+        def saved():
+            self.reminder_entry.set_sensitive(True)
+            self.reminder_entry.set_text("")
+            self._show_reminder_status("Added and synced to Google Tasks.")
 
-            def done():
-                self.reminder_entry.set_sensitive(True)
-                if err:
-                    self._show_reminder_status(f"Could not save: {err}", error=True)
-                    return False
-                self.reminder_entry.set_text("")
-                self.reminders = reminders
-                self.task_list_label = label
-                self._show_reminder_status("Added and synced to Google Tasks.")
-                self._render_reminders()
-                return False
+        def failed(err):
+            self.reminder_entry.set_sensitive(True)
+            if isinstance(err, TimeoutError):  # it may still arrive later
+                message = "No answer yet. Check the list before adding it again."
+            else:
+                message = f"Could not save: {err}"
+            self._show_reminder_status(message, error=True)
 
-            GLib.idle_add(done)
-
-        threading.Thread(target=worker, daemon=True).start()
+        self._edit_reminders(lambda backend: backend.add_reminder(text, due), saved, failed)
 
     def _on_toggle_reminder(self, item: ReminderItem, new_state: bool):
-        item.completed = new_state
+        self.reminders = [replace(r, completed=new_state) if r is item else r for r in self.reminders]
         self._render_reminders()
-
-        def worker():
-            err = None
-            try:
-                self.backend.toggle_reminder(item.source_uid, item.uid, new_state)
-                reminders, label = self.backend.fetch_reminders()
-            except Exception as exc:
-                err = str(exc)
-                reminders, label = None, None
-
-            def done():
-                if err:
-                    self._show_reminder_status(f"Update failed: {err}", error=True)
-                    self._reload_all_async(refresh_remote=False)
-                    return False
-                self.reminders = reminders
-                self.task_list_label = label
-                self._show_reminder_status("Updated in Google Tasks.")
-                self._render_reminders()
-                return False
-
-            GLib.idle_add(done)
-
-        threading.Thread(target=worker, daemon=True).start()
+        self._edit_reminders(
+            lambda backend: backend.toggle_reminder(item.source_uid, item.uid, new_state),
+            lambda: self._show_reminder_status("Updated in Google Tasks."),
+            lambda err: self._show_reminder_status(f"Update failed: {err}", error=True),
+        )
 
     def _on_delete_reminder(self, item: ReminderItem):
-        self.reminders = [r for r in self.reminders if r.uid != item.uid]
+        self.reminders = [r for r in self.reminders if r is not item]
         self._render_reminders()
-
-        def worker():
-            err = None
-            try:
-                self.backend.delete_reminder(item.source_uid, item.uid)
-                reminders, label = self.backend.fetch_reminders()
-            except Exception as exc:
-                err = str(exc)
-                reminders, label = None, None
-
-            def done():
-                if err:
-                    self._show_reminder_status(f"Delete failed: {err}", error=True)
-                    self._reload_all_async(refresh_remote=False)
-                    return False
-                self.reminders = reminders
-                self.task_list_label = label
-                self._show_reminder_status("Deleted from Google Tasks.")
-                self._render_reminders()
-                return False
-
-            GLib.idle_add(done)
-
-        threading.Thread(target=worker, daemon=True).start()
+        self._edit_reminders(
+            lambda backend: backend.delete_reminder(item.source_uid, item.uid),
+            lambda: self._show_reminder_status("Deleted from Google Tasks."),
+            lambda err: self._show_reminder_status(f"Delete failed: {err}", error=True),
+        )
 
 
 def _blur_supported(display: Gdk.Display | None) -> bool:
@@ -2367,7 +2790,13 @@ class LunariaCalendarApp(Gtk.Application):
         win = self.get_active_window()
         if win is None:
             win = LunariaCalendarWindow(self)
+            self._heartbeat()
+            GLib.timeout_add_seconds(HEARTBEAT_SECONDS, self._heartbeat)
         win.present()
+
+    def _heartbeat(self) -> bool:
+        print(HEARTBEAT, flush=True)
+        return GLib.SOURCE_CONTINUE
 
 
 def main() -> int:

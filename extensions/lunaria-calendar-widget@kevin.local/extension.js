@@ -10,7 +10,10 @@ import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
 const EDGE_MARGIN_RIGHT = 0;
 const EDGE_MARGIN_TOP = 2;
 const DEFAULT_WIDGET_WIDTH = 426;
-const MAX_CRASH_RESTARTS = 5;
+const MAX_RESTART_DELAY_MS = 60_000;
+const HEARTBEAT = '@heartbeat';
+const HEARTBEAT_CHECK_SECONDS = 15;
+const HEARTBEAT_LIMIT_US = 45_000_000;
 const CRASH_RESET_US = 10_000_000;
 const RESTART_DELAY_MS = 1500;
 
@@ -29,6 +32,7 @@ export default class LunariaCalendarWidgetExtension extends Extension {
         this._cancellable = null;
         this._stdoutStream = null;
         this._launchTimeUs = 0;
+        this._lastHeartbeatUs = 0;
 
         global.display.connectObject(
             'window-created', (_display, window) => this._onWindowCreated(window),
@@ -46,11 +50,33 @@ export default class LunariaCalendarWidgetExtension extends Extension {
             this
         );
 
+        this._watchdogId = GLib.timeout_add_seconds(
+            GLib.PRIORITY_DEFAULT, HEARTBEAT_CHECK_SECONDS, () => {
+                this._restartIfFrozen();
+                return GLib.SOURCE_CONTINUE;
+            });
+
         this._launchWidget();
+    }
+
+    _restartIfFrozen() {
+        // Zero until this widget process has sent its first heartbeat.
+        if (!this._subprocess || !this._lastHeartbeatUs)
+            return;
+        if (GLib.get_monotonic_time() - this._lastHeartbeatUs < HEARTBEAT_LIMIT_US)
+            return;
+        console.warn('LunariaCalendarWidget: widget stopped responding, restarting it');
+        this._lastHeartbeatUs = 0;
+        this._subprocess.force_exit();
     }
 
     disable() {
         this._enabled = false;
+
+        if (this._watchdogId) {
+            GLib.source_remove(this._watchdogId);
+            this._watchdogId = 0;
+        }
 
         if (this._sizeTimerId) {
             GLib.source_remove(this._sizeTimerId);
@@ -129,6 +155,7 @@ export default class LunariaCalendarWidgetExtension extends Extension {
             return;
 
         this._launchTimeUs = GLib.get_monotonic_time();
+        this._lastHeartbeatUs = 0;
         this._stdoutStream = Gio.DataInputStream.new(this._subprocess.get_stdout_pipe());
         this._readOutput();
 
@@ -160,17 +187,15 @@ export default class LunariaCalendarWidgetExtension extends Extension {
             if (!this._enabled)
                 return;
 
-            if (this._crashCount < MAX_CRASH_RESTARTS) {
-                if (this._relaunchTimerId)
-                    GLib.source_remove(this._relaunchTimerId);
-                this._relaunchTimerId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, RESTART_DELAY_MS, () => {
-                    this._relaunchTimerId = 0;
-                    this._launchWidget();
-                    return GLib.SOURCE_REMOVE;
-                });
-            } else {
-                console.error('LunariaCalendarWidget: max restart attempts reached');
-            }
+            // Never give up, but wait longer each time it fails right away.
+            const delay = Math.min(MAX_RESTART_DELAY_MS, RESTART_DELAY_MS * 2 ** Math.min(this._crashCount, 10));
+            if (this._relaunchTimerId)
+                GLib.source_remove(this._relaunchTimerId);
+            this._relaunchTimerId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, delay, () => {
+                this._relaunchTimerId = 0;
+                this._launchWidget();
+                return GLib.SOURCE_REMOVE;
+            });
         });
     }
 
@@ -182,10 +207,15 @@ export default class LunariaCalendarWidgetExtension extends Extension {
 
         stream.read_line_async(GLib.PRIORITY_DEFAULT, cancellable, (obj, res) => {
             try {
-                const [line, length] = obj.read_line_finish_utf8(res);
-                if (line === null)
+                // Decode here: a bad byte must not stop the reading, because the
+                // widget freezes once its output pipe is full.
+                const [bytes] = obj.read_line_finish(res);
+                if (bytes === null)
                     return;
-                if (length > 0)
+                const line = new TextDecoder().decode(bytes);
+                if (line === HEARTBEAT)
+                    this._lastHeartbeatUs = GLib.get_monotonic_time();
+                else if (line)
                     console.log(`LunariaCalendarWidget: ${line}`);
             } catch (e) {
                 if (e.matches(Gio.IOErrorEnum, Gio.IOErrorEnum.CANCELLED))

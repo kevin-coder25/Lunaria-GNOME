@@ -1,7 +1,7 @@
 {
   "uuid": "lunaria-calendar-widget@kevin.local",
-  "name": "Lunaria Calendar & Reminders Widget",
-  "description": "Cosmic Aurora Glass top-right desktop calendar widget with Google Calendar and Reminders (Google Tasks) integration.",
+  "name": "Google Calendar & Reminder Widget",
+  "description": "Cosmic Aurora Glass top-right desktop calendar widget with Google Calendar and Reminders (Google Tasks) integration. Add any Google account from the widget.",
   "shell-version": ["48", "49", "50", "51"],
   "version": 1
 }
