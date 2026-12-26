@@ -89,6 +89,16 @@ cd Lunaria-GNOME
 
 > **Note:** On Wayland, newly added GNOME Shell extensions register on the next session start. **Log out and log back in** after installing so the Genie animations, dock zoom, and top-right Calendar & Reminders widget activate cleanly.
 
+The installer changes your theme, icons, GTK config files and dark mode setting. It keeps a copy of what you had before.
+
+### Uninstall
+
+```bash
+./install.sh --uninstall
+```
+
+This removes the theme and extensions and brings back your earlier settings and GTK files. The icon pack stays installed.
+
 ### Install Icons Only
 
 If you only want the **macOS 27 (Golden Gate)** icon pack (Standard, Light, and Dark variants) adapted for Fedora GNOME:
@@ -126,7 +136,7 @@ Lunaria-GNOME/
 ├── scripts/
 │   └── install-icons.sh      # Installs macOS 27 Golden Gate icons (Light/Dark/Standard)
 ├── theme/Lunaria-GNOME/      # GNOME Shell, GTK3, GTK4, and Chromium theme bundle
-├── install.sh                # One-command installer & gsettings applier
+├── install.sh                # One-command installer & uninstaller
 ├── .gitignore
 └── LICENSE                   # MIT License
 ```
